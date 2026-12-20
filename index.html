@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>LEN SHARE '95 // RPG SIMULATOR</title>
+  <title>LEN SHARE '95 // RPG SIMULATOR v2</title>
   <style>
     :root {
       --bg: #0c0f0a;
@@ -27,7 +27,7 @@
       );
     }
 
-    .container { max-width: 960px; margin: 0 auto; }
+    .container { max-width: 1020px; margin: 0 auto; }
 
     .header {
       border: 2px solid var(--border);
@@ -58,12 +58,12 @@
     }
 
     .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-    @media (max-width: 720px) { .grid { grid-template-columns: 1fr; } }
+    @media (max-width: 760px) { .grid { grid-template-columns: 1fr; } }
 
     input, button {
       background: #070a06; color: var(--text);
       border: 1px solid var(--border); padding: 8px 10px;
-      font-size: 0.95rem;
+      font-size: 0.92rem;
     }
     input { width: 100%; margin-bottom: 8px; }
     button {
@@ -79,14 +79,23 @@
     button.cyan { border-color: var(--cyan); color: var(--cyan); }
     button.cyan:hover:not(:disabled) { background: var(--cyan); color: #050804; }
 
-    .btn-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+    .btn-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+    .btn-row button { flex: 1 1 46%; font-size: 0.82rem; padding: 7px 6px; }
 
-    table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+    .timer-box {
+      font-size: 1.4rem; font-weight: bold; padding: 4px 12px;
+      border: 2px solid var(--cyan); color: var(--cyan); background: #071316;
+      letter-spacing: 2px;
+    }
+    .timer-box.urgent { border-color: var(--danger); color: var(--danger); background: #1d0808; }
+
+    table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
     th, td { border: 1px solid var(--border-dim); padding: 6px 8px; text-align: left; }
     th { color: var(--amber); background: #0e140c; }
+    .table-wrap { overflow-x: auto; }
 
     .log {
-      height: 170px; overflow-y: auto; background: #070a06;
+      height: 165px; overflow-y: auto; background: #070a06;
       border: 1px solid var(--border-dim); padding: 8px; font-size: 0.85rem;
     }
     .log div { margin-bottom: 4px; border-bottom: 1px dotted #1b2e1b; padding-bottom: 3px; }
@@ -110,7 +119,7 @@
 <body>
   <div class="container">
     <div class="header">
-      <h1>&gt; LEN_SHARE.EXE [1995 EDITION]</h1>
+      <h1>&gt; LEN_SHARE.EXE [v2.0 // 1995]</h1>
       <div id="topBadges">
         <span class="badge">OFFLINE / LOBBY</span>
       </div>
@@ -145,34 +154,38 @@
           ROUND: <span id="uiRound">1</span> |
           BASE: <span id="uiBase">1000</span> THB |
           PHASE: <span id="uiStatus" style="color:var(--cyan);">LOBBY</span>
+          <div id="myStats" class="small" style="margin-top:4px;"></div>
         </div>
-        <div id="myStats" class="small"></div>
+        <div id="timerDisplay" class="timer-box">--:--</div>
       </div>
 
       <div class="grid">
-        <!-- LEFT: LEDGER -->
+        <!-- LEFT: LIVE LEDGER -->
         <div class="panel">
-          <h2>// THE LEDGER (สมุดแชร์)</h2>
-          <table>
-            <thead>
-              <tr>
-                <th>Player</th>
-                <th>Status</th>
-                <th>Cash</th>
-                <th>Rep</th>
-                <th>Bid?</th>
-              </tr>
-            </thead>
-            <tbody id="playerTable"></tbody>
-          </table>
+          <h2>// PLAYERS (สมุดแชร์)</h2>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Player</th>
+                  <th>Status</th>
+                  <th>Cash</th>
+                  <th>Rep</th>
+                  <th>Bid?</th>
+                </tr>
+              </thead>
+              <tbody id="playerTable"></tbody>
+            </table>
+          </div>
 
           <div id="organizerControls" class="hidden" style="margin-top:12px; border-top:1px dashed var(--amber); padding-top:10px;">
             <div class="small" style="color:var(--amber); margin-bottom:6px;">[ ORGANIZER TERMINAL ]</div>
             <div class="btn-row">
-              <button class="amber" id="startRoundBtn">Start Round (Take Round 1 Pot if R1)</button>
+              <button class="amber" id="startRoundBtn">Start R1 (Take Pot)</button>
               <button class="amber" id="revealBtn">Reveal Bids &amp; Payout</button>
-              <button class="danger" id="phantomBtn">Inject Phantom Player (มือผี)</button>
-              <button id="nextRoundBtn">Open Next Round</button>
+              <button id="nextRoundBtn">Open Next Round (60s)</button>
+              <button class="danger" id="phantomBtn">Inject Phantom (มือผี)</button>
+              <button class="cyan" id="fakeBidBtn">Drop Fake Bid Rumor</button>
             </div>
           </div>
         </div>
@@ -182,7 +195,7 @@
           <h2>// SEALED BID &amp; CHAOS MENU</h2>
 
           <div id="bidBox" style="margin-bottom:12px;">
-            <label>Your Secret Interest Bid (THB discount offered to others):</label>
+            <label>Your Secret Interest Bid (THB discount offered):</label>
             <input id="bidInput" type="number" min="0" step="50" value="200" />
             <button id="submitBidBtn" style="width:100%;">[ SUBMIT SEALED BID ]</button>
             <div id="bidStatusMsg" class="small" style="margin-top:4px;"></div>
@@ -193,12 +206,38 @@
             <div class="btn-row">
               <button class="danger" id="fleeBtn">Flee to Laos (หนีข้ามโขง)</button>
               <button class="cyan" id="auditBtn">Audit Ledger (จับมือผี)</button>
+              <button class="amber" id="bribeBtn">Bribe Org (-300B, +25 Rep)</button>
+              <button class="danger" id="policeBtn">Call Police (แจ้งตำรวจ)</button>
+              <button class="amber" id="sharkBtn">Loan Shark (+1000B, -30 Rep)</button>
             </div>
             <div style="display:flex; gap:6px; margin-top:8px;">
               <input id="whisperInput" placeholder="Broadcast taunt / bluff..." style="margin:0;" maxlength="60" />
               <button id="whisperBtn">SEND</button>
             </div>
           </div>
+        </div>
+      </div>
+
+      <!-- ROUND HISTORY TABLE (BIDS & RESULTS) -->
+      <div class="panel">
+        <h2>// ROUND HISTORY: BIDS &amp; RESULTS</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Rnd</th>
+                <th>Winner</th>
+                <th>Winning Bid</th>
+                <th>All Bids (THB)</th>
+                <th>Pot Paid</th>
+                <th>Alive Pays</th>
+                <th>Dead Pays</th>
+              </tr>
+            </thead>
+            <tbody id="historyTable">
+              <tr><td colspan="7" class="small" style="text-align:center;">No rounds completed yet.</td></tr>
+            </tbody>
+          </table>
         </div>
       </div>
 
@@ -238,7 +277,8 @@
     const app = initializeApp(firebaseConfig);
     const db = getDatabase(app);
 
-    let state = { roomCode: null, playerId: null, isOrg: false, room: null, lastAlertId: null };
+    const BID_SECONDS = 60;
+    let state = { roomCode: null, playerId: null, isOrg: false, room: null, lastAlertId: null, timerInt: null };
 
     const $ = id => document.getElementById(id);
     const uid = () => "p_" + Math.random().toString(36).slice(2, 8);
@@ -249,6 +289,29 @@
     }
     async function triggerAlert(title, body) {
       await set(ref(db, `rooms/${state.roomCode}/alert`), { id: Date.now(), title, body });
+    }
+
+    // COUNTDOWN LOOP
+    function startTimerLoop() {
+      if (state.timerInt) clearInterval(state.timerInt);
+      state.timerInt = setInterval(() => {
+        const r = state.room;
+        const box = $("timerDisplay");
+        if (!r || r.status !== "BIDDING" || !r.bidDeadline) {
+          box.textContent = "--:--";
+          box.classList.remove("urgent");
+          return;
+        }
+        const left = Math.max(0, Math.ceil((r.bidDeadline - Date.now()) / 1000));
+        const mm = String(Math.floor(left / 60)).padStart(2, "0");
+        const ss = String(left % 60).padStart(2, "0");
+        box.textContent = `${mm}:${ss}`;
+        box.classList.toggle("urgent", left <= 15);
+        if (left === 0 && r.players && r.players[state.playerId]) {
+          $("submitBidBtn").disabled = true;
+          $("bidStatusMsg").textContent = "Time is up! Waiting for Organizer to reveal.";
+        }
+      }, 250);
     }
 
     // CREATE ROOM
@@ -262,11 +325,13 @@
         status: "LOBBY",
         round: 1,
         baseShare,
+        bidDeadline: 0,
         organizer: playerId,
         players: {
           [playerId]: { name, status: "ALIVE", cash: 0, rep: 100, hasBid: false, isPhantom: false }
         },
         bids: {},
+        history: {},
         log: { init: { text: `Room ${roomCode} opened by ${name} (Base: ${baseShare} THB).`, type: "sys", ts: Date.now() } }
       });
 
@@ -298,6 +363,7 @@
       $("gameView").classList.remove("hidden");
       $("uiRoomCode").textContent = roomCode;
       if (isOrg) $("organizerControls").classList.remove("hidden");
+      startTimerLoop();
 
       onValue(ref(db, `rooms/${roomCode}`), snap => {
         if (!snap.exists()) return;
@@ -319,12 +385,13 @@
 
       if (me) {
         $("myStats").textContent = `YOU: ${me.name} | ${me.status} | CASH: ${me.cash} THB | REP: ${me.rep}`;
+        const timeLeft = r.bidDeadline ? r.bidDeadline - Date.now() : 1;
         $("bidStatusMsg").textContent = me.hasBid ? "Sealed bid locked in." : "";
-        $("submitBidBtn").disabled = !(r.status === "BIDDING" && me.status === "ALIVE" && !me.hasBid);
+        $("submitBidBtn").disabled = !(r.status === "BIDDING" && me.status === "ALIVE" && !me.hasBid && timeLeft > 0);
         $("fleeBtn").disabled = (me.status !== "DEAD" || me.cash <= 0);
       }
 
-      // Table
+      // Live Players Table
       const tbody = $("playerTable");
       tbody.innerHTML = "";
       Object.entries(players).forEach(([id, p]) => {
@@ -338,6 +405,27 @@
             <td>${p.hasBid ? "LOCKED" : "-"}</td>
           </tr>`;
       });
+
+      // Round History Table
+      const hbody = $("historyTable");
+      const hist = Object.values(r.history || {}).sort((a, b) => a.round - b.round);
+      if (hist.length === 0) {
+        hbody.innerHTML = `<tr><td colspan="7" class="small" style="text-align:center;">No rounds completed yet.</td></tr>`;
+      } else {
+        hbody.innerHTML = "";
+        hist.forEach(h => {
+          hbody.innerHTML += `
+            <tr>
+              <td>R${h.round}</td>
+              <td style="color:var(--amber);">${h.winner}</td>
+              <td>${h.winBid} THB</td>
+              <td class="small">${h.allBids}</td>
+              <td style="color:var(--border);">${h.pot} THB</td>
+              <td>${h.alivePay}</td>
+              <td>${h.deadPay}</td>
+            </tr>`;
+        });
+      }
 
       // Organizer buttons
       $("startRoundBtn").disabled = r.status !== "LOBBY";
@@ -365,14 +453,14 @@
       }
     }
 
-    // ORGANIZER: START ROUND (Round 1 goes to Organizer automatically)
+    // START R1 (Organizer takes full pot)
     $("startRoundBtn").onclick = async () => {
       const r = state.room;
       const pCount = Object.keys(r.players).length;
       const pot = (pCount - 1) * r.baseShare;
 
       if (r.round === 1) {
-        const updates = { status: "REVEAL" };
+        const updates = { status: "REVEAL", bidDeadline: 0 };
         updates[`players/${r.organizer}/status`] = "DEAD";
         updates[`players/${r.organizer}/cash`] = pot;
         Object.keys(r.players).forEach(id => {
@@ -380,11 +468,17 @@
             updates[`players/${id}/cash`] = (r.players[id].cash || 0) - r.baseShare;
           }
         });
+        updates[`history/r1`] = {
+          round: 1,
+          winner: `${r.players[r.organizer].name} (Org)`,
+          winBid: 0,
+          allBids: "No bidding (Org takes R1)",
+          pot,
+          alivePay: r.baseShare,
+          deadPay: 0
+        };
         await update(ref(db, `rooms/${state.roomCode}`), updates);
         await addLog(`ROUND 1: Organizer took the full ${pot} THB pot (0% interest) and turned DEAD.`, "win");
-      } else {
-        await update(ref(db, `rooms/${state.roomCode}`), { status: "BIDDING", bids: {} });
-        await addLog(`ROUND ${r.round}: Sealed bidding is OPEN.`, "sys");
       }
     };
 
@@ -410,38 +504,54 @@
 
       let winnerId = null;
       let highBid = -1;
+      const bidSummary = [];
+
       aliveIds.forEach(id => {
         const b = bids[id] ?? 0;
+        bidSummary.push(`${r.players[id].name}:${b}`);
         if (b > highBid) { highBid = b; winnerId = id; }
       });
 
-      const updates = { status: "REVEAL" };
+      const updates = { status: "REVEAL", bidDeadline: 0 };
       let pot = 0;
+      const alivePay = Math.max(0, r.baseShare - highBid);
+      const deadPay = r.baseShare;
 
       Object.entries(r.players).forEach(([id, p]) => {
         updates[`players/${id}/hasBid`] = false;
         if (id === winnerId || p.status === "FLED" || p.status === "BUSTED") return;
-        const pay = p.status === "DEAD" ? r.baseShare : Math.max(0, r.baseShare - highBid);
+        const pay = p.status === "DEAD" ? deadPay : alivePay;
         pot += pay;
         updates[`players/${id}/cash`] = (p.cash || 0) - pay;
       });
 
       updates[`players/${winnerId}/status`] = "DEAD";
       updates[`players/${winnerId}/cash`] = (r.players[winnerId].cash || 0) + pot;
+      updates[`history/r${r.round}`] = {
+        round: r.round,
+        winner: r.players[winnerId].name,
+        winBid: highBid,
+        allBids: bidSummary.join(", "),
+        pot,
+        alivePay,
+        deadPay
+      };
 
       await update(ref(db, `rooms/${state.roomCode}`), updates);
-      await addLog(`ROUND ${r.round} RESULT: ${r.players[winnerId].name} won with a ${highBid} THB bid and collected ${pot} THB!`, "win");
+      await addLog(`ROUND ${r.round} RESULT: ${r.players[winnerId].name} won (${highBid} THB bid) -> Pot: ${pot} THB!`, "win");
     };
 
-    // NEXT ROUND
+    // NEXT ROUND (WITH 60s COUNTDOWN)
     $("nextRoundBtn").onclick = async () => {
       const r = state.room;
+      const deadline = Date.now() + BID_SECONDS * 1000;
       await update(ref(db, `rooms/${state.roomCode}`), {
         round: r.round + 1,
         status: "BIDDING",
+        bidDeadline: deadline,
         bids: {}
       });
-      await addLog(`--- ROUND ${r.round + 1} OPEN: Submit sealed bids ---`, "sys");
+      await addLog(`--- ROUND ${r.round + 1} OPEN: 60s countdown started! ---`, "sys");
     };
 
     // CHAOS: FLEE TO LAOS
@@ -449,21 +559,17 @@
       const me = state.room.players[state.playerId];
       const caught = Math.random() < 0.4;
       if (caught) {
-        await update(ref(db, `rooms/${state.roomCode}/players/${state.playerId}`), {
-          status: "BUSTED", cash: 0, rep: 0
-        });
+        await update(ref(db, `rooms/${state.roomCode}/players/${state.playerId}`), { status: "BUSTED", cash: 0, rep: 0 });
         await addLog(`${me.name} tried to FLEE TO LAOS... BUSTED at Nong Khai! Lost all cash.`, "chaos");
         await triggerAlert("BORDER BUST!", `${me.name} tried to flee across the Mekong with ${me.cash} THB and got caught by police!`);
       } else {
-        await update(ref(db, `rooms/${state.roomCode}/players/${state.playerId}`), {
-          status: "FLED", rep: 0
-        });
+        await update(ref(db, `rooms/${state.roomCode}/players/${state.playerId}`), { status: "FLED", rep: 0 });
         await addLog(`${me.name} FLED TO LAOS with ${me.cash} THB! Circle is short a payer.`, "chaos");
         await triggerAlert("ESCAPED TO LAOS!", `${me.name} crossed the Mekong with ${me.cash} THB! The circle is in trouble!`);
       }
     };
 
-    // CHAOS: PHANTOM PLAYER (ORGANIZER ONLY)
+    // CHAOS: PHANTOM PLAYER (ORG)
     $("phantomBtn").onclick = async () => {
       const fakeId = "ghost_" + Math.random().toString(36).slice(2, 6);
       const fakeNames = ["Uncle_Fake", "Ghost_Noi", "Phantom_Ek", "Shadow_Bea"];
@@ -474,6 +580,12 @@
       await addLog(`${name} joined the circle.`, "sys");
     };
 
+    // CHAOS: FAKE BID RUMOR (ORG)
+    $("fakeBidBtn").onclick = async () => {
+      const fakeAmount = Math.floor(Math.random() * 250 + 150);
+      await addLog(`[RUMOR] Organizer whispers: "Someone just privately bid ~${fakeAmount} THB..."`, "chaos");
+    };
+
     // CHAOS: AUDIT LEDGER
     $("auditBtn").onclick = async () => {
       const r = state.room;
@@ -482,13 +594,49 @@
         const names = ghosts.map(([_, p]) => p.name).join(", ");
         await update(ref(db, `rooms/${state.roomCode}/players/${r.organizer}`), { rep: 0 });
         await addLog(`AUDIT SUCCESS! Phantom player(s) exposed: ${names}. Organizer busted!`, "chaos");
-        await triggerAlert("AUDIT EXPOSED FRAUD!", `Caught phantom player(s): ${names}! The Organizer's reputation is destroyed.`);
+        await triggerAlert("AUDIT EXPOSED FRAUD!", `Caught phantom player(s): ${names}! The Organizer's Rep is now 0.`);
       } else {
         await update(ref(db, `rooms/${state.roomCode}/players/${state.playerId}`), {
           rep: Math.max(0, (r.players[state.playerId].rep || 100) - 20)
         });
         await addLog(`${r.players[state.playerId].name} called an audit... CLEAN LEDGER (-20 Rep).`, "sys");
       }
+    };
+
+    // CHAOS: BRIBE ORGANIZER
+    $("bribeBtn").onclick = async () => {
+      const me = state.room.players[state.playerId];
+      await update(ref(db, `rooms/${state.roomCode}/players/${state.playerId}`), {
+        cash: (me.cash || 0) - 300,
+        rep: Math.min(100, (me.rep || 0) + 25)
+      });
+      await addLog(`${me.name} slipped 300 THB under the table to buy goodwill (+25 Rep).`, "win");
+    };
+
+    // CHAOS: CALL POLICE
+    $("policeBtn").onclick = async () => {
+      const r = state.room;
+      const criminals = Object.values(r.players).filter(p => p.status === "FLED" || p.isPhantom);
+      if (criminals.length > 0) {
+        const names = criminals.map(c => c.name).join(", ");
+        await addLog(`POLICE RAID! Warrants issued for: ${names}!`, "chaos");
+        await triggerAlert("POLICE RAID!", `Officers froze the ledger and flagged: ${names}!`);
+      } else {
+        await update(ref(db, `rooms/${state.roomCode}/players/${state.playerId}`), {
+          rep: Math.max(0, (r.players[state.playerId].rep || 100) - 30)
+        });
+        await addLog(`${r.players[state.playerId].name} called the cops on a clean circle (-30 Rep).`, "sys");
+      }
+    };
+
+    // CHAOS: LOAN SHARK
+    $("sharkBtn").onclick = async () => {
+      const me = state.room.players[state.playerId];
+      await update(ref(db, `rooms/${state.roomCode}/players/${state.playerId}`), {
+        cash: (me.cash || 0) + 1000,
+        rep: Math.max(0, (me.rep || 0) - 30)
+      });
+      await addLog(`${me.name} borrowed 1,000 THB from a Loan Shark (+1000 THB, -30 Rep).`, "chaos");
     };
 
     // WHISPER / BLUFF
