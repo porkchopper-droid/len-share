@@ -3,13 +3,13 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>LEN SHARE '95 // RPG SIMULATOR v2.1</title>
+  <title>LEN SHARE '95 // RPG SIMULATOR v2</title>
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
   <div class="container">
     <div class="header">
-      <h1>&gt; LEN_SHARE.EXE [v2.1 // 1995]</h1>
+      <h1>&gt; LEN_SHARE.EXE [v2.0 // 1995]</h1>
       <div id="topBadges">
         <span class="badge">OFFLINE / LOBBY</span>
       </div>
@@ -21,14 +21,14 @@
       <p class="small">Create a room as the <b>Organizer (ท้าวแชร์)</b> or enter a 4-letter Room Code to join from your own phone/laptop.</p>
       <div class="grid">
         <div>
-          <label>Your Name / Alias</label>
+          <label for="playerName">Your Name / Alias</label>
           <input id="playerName" placeholder="e.g. Somchai, Lek, Boss..." maxlength="18" />
-          <label>Base Share (THB / Month) [Organizer Only]</label>
+          <label for="baseShareInput">Base Share (THB / Month) [Organizer Only]</label>
           <input id="baseShareInput" type="number" value="1000" min="100" step="100" />
           <button class="amber" id="createBtn" style="width:100%;">[ CREATE NEW ROOM ]</button>
         </div>
         <div>
-          <label>Room Code (to join existing)</label>
+          <label for="roomCodeInput">Room Code (to join existing)</label>
           <input id="roomCodeInput" placeholder="e.g. A7K2" maxlength="4" style="text-transform:uppercase;" />
           <button class="cyan" id="joinBtn" style="width:100%; margin-top: 24px;">[ JOIN ROOM ]</button>
         </div>
@@ -85,7 +85,7 @@
           <h2>// SEALED BID &amp; CHAOS MENU</h2>
 
           <div id="bidBox" style="margin-bottom:12px;">
-            <label>Your Secret Interest Bid (THB discount offered):</label>
+            <label for="bidInput">Your Secret Interest Bid (THB discount offered):</label>
             <input id="bidInput" type="number" min="0" step="50" value="200" />
             <button id="submitBidBtn" style="width:100%;">[ SUBMIT SEALED BID ]</button>
             <div id="bidStatusMsg" class="small" style="margin-top:4px;"></div>
@@ -101,7 +101,7 @@
               <button class="amber" id="sharkBtn">Loan Shark (+1000B, -30 Rep)</button>
             </div>
             <div style="display:flex; gap:6px; margin-top:8px;">
-              <input id="whisperInput" placeholder="Broadcast taunt / bluff..." style="margin:0;" maxlength="60" />
+              <input id="whisperInput" aria-label="Broadcast taunt or bluff" placeholder="Broadcast taunt / bluff..." style="margin:0;" maxlength="60" />
               <button id="whisperBtn">SEND</button>
             </div>
           </div>
