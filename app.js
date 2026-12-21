@@ -16,6 +16,11 @@ const firebaseConfig = {
 const app = initializeApp(firebaseConfig);
 const db = getDatabase(app);
 
+// Difference between this device's clock and Firebase's
+let clockOffset = 0;
+onValue(ref(db, ".info/serverTimeOffset"), snap => { clockOffset = snap.val() || 0; });
+const now = () => Date.now() + clockOffset;
+
 const BID_SECONDS = 60;
 const state = { roomCode: null, playerId: null, isOrg: false, room: null, lastAlertId: null, timerInt: null };
 
@@ -45,7 +50,7 @@ function startTimerLoop() {
       box.classList.remove("urgent");
       return;
     }
-    const left = Math.max(0, Math.ceil((r.bidDeadline - Date.now()) / 1000));
+    const left = Math.max(0, Math.ceil((r.bidDeadline - now()) / 1000));
     const mm = String(Math.floor(left / 60)).padStart(2, "0");
     const ss = String(left % 60).padStart(2, "0");
     box.textContent = `${mm}:${ss}`;
@@ -107,11 +112,49 @@ function enterRoom(roomCode, playerId, isOrg) {
   $("uiRoomCode").textContent = roomCode;
   if (isOrg) $("organizerControls").classList.remove("hidden");
   startTimerLoop();
+  saveSession(roomCode, playerId);
 
   onValue(ref(db, `rooms/${roomCode}`), snap => {
     if (!snap.exists()) return;
     state.room = snap.val();
     render();
+  });
+}
+
+// SAVED SEAT
+// sessionStorage: survives a reload of this tab. localStorage: survives closing it.
+const SEAT_KEY = "lenShareSeat";
+function saveSession(roomCode, playerId) {
+  const seat = JSON.stringify({ roomCode, playerId });
+  try { sessionStorage.setItem(SEAT_KEY, seat); localStorage.setItem(SEAT_KEY, seat); } catch {}
+}
+function loadSeat(storage) {
+  try { return JSON.parse(window[storage].getItem(SEAT_KEY)); } catch { return null; }
+}
+async function resumeSeat(seat) {
+  const snap = await get(ref(db, `rooms/${seat.roomCode}`));
+  const room = snap.val();
+  if (!room?.players?.[seat.playerId]) return;
+  enterRoom(seat.roomCode, seat.playerId, room.organizer === seat.playerId);
+}
+const tabSeat = loadSeat("sessionStorage");
+const oldSeat = loadSeat("localStorage");
+if (tabSeat) {
+  resumeSeat(tabSeat);
+} else if (oldSeat) {
+  $("resumeBtn").textContent = `[ RESUME SEAT IN ROOM ${oldSeat.roomCode} ]`;
+  $("resumeBtn").classList.remove("hidden");
+  $("resumeBtn").onclick = () => resumeSeat(oldSeat);
+}
+
+// Cells are [text, color, className]; textContent never runs markup
+function addRow(tbody, cells) {
+  const tr = tbody.insertRow();
+  cells.forEach(([text, color, className]) => {
+    const td = tr.insertCell();
+    td.textContent = text;
+    if (color) td.style.color = color;
+    if (className) td.className = className;
   });
 }
 
@@ -123,12 +166,13 @@ function render() {
 
   $("uiRound").textContent = r.round;
   $("uiBase").textContent = r.baseShare;
+  $("bidInput").max = r.baseShare - 1;
   $("uiStatus").textContent = r.status;
   $("topBadges").innerHTML = `<span class="badge amber">ROOM: ${state.roomCode}</span> <span class="badge">${state.isOrg ? "ORGANIZER" : "MEMBER"}</span>`;
 
   if (me) {
     $("myStats").textContent = `YOU: ${me.name} | ${me.status} | CASH: ${me.cash} THB | REP: ${me.rep}`;
-    const timeLeft = r.bidDeadline ? r.bidDeadline - Date.now() : 1;
+    const timeLeft = r.bidDeadline ? r.bidDeadline - now() : 1;
     $("bidStatusMsg").textContent = me.hasBid ? "Sealed bid locked in." : "";
     $("submitBidBtn").disabled = !(r.status === "BIDDING" && me.status === "ALIVE" && !me.hasBid && timeLeft > 0);
     $("fleeBtn").disabled = (me.status !== "DEAD" || me.cash <= 0);
@@ -139,14 +183,13 @@ function render() {
   tbody.innerHTML = "";
   Object.entries(players).forEach(([id, p]) => {
     const badgeColor = p.status === "ALIVE" ? "var(--border)" : (p.status === "DEAD" ? "var(--amber)" : "var(--danger)");
-    tbody.innerHTML += `
-      <tr>
-        <td>${p.name}${id === r.organizer ? " ★" : ""}</td>
-        <td style="color:${badgeColor};">${p.status}</td>
-        <td>${p.cash}</td>
-        <td>${p.rep}</td>
-        <td>${p.hasBid ? "LOCKED" : "-"}</td>
-      </tr>`;
+    addRow(tbody, [
+      [p.name + (id === r.organizer ? " ★" : "")],
+      [p.status, badgeColor],
+      [p.cash],
+      [p.rep],
+      [p.hasBid ? "LOCKED" : "-"]
+    ]);
   });
 
   // Round History Table
@@ -157,16 +200,15 @@ function render() {
   } else {
     hbody.innerHTML = "";
     hist.forEach(h => {
-      hbody.innerHTML += `
-        <tr>
-          <td>R${h.round}</td>
-          <td style="color:var(--amber);">${h.winner}</td>
-          <td>${h.winBid} THB</td>
-          <td class="small">${h.allBids}</td>
-          <td style="color:var(--border);">${h.pot} THB</td>
-          <td>${h.alivePay}</td>
-          <td>${h.deadPay}</td>
-        </tr>`;
+      addRow(hbody, [
+        [`R${h.round}`],
+        [h.winner, "var(--amber)"],
+        [`${h.winBid} THB`],
+        [h.allBids, "", "small"],
+        [`${h.pot} THB`, "var(--border)"],
+        [h.alivePay],
+        [h.deadPay]
+      ]);
     });
   }
 
@@ -174,6 +216,7 @@ function render() {
   $("startRoundBtn").disabled = r.status !== "LOBBY";
   $("revealBtn").disabled = r.status !== "BIDDING";
   $("nextRoundBtn").disabled = r.status !== "REVEAL";
+  $("phantomBtn").disabled = r.status === "ENDED";
 
   // Logs
   const logBox = $("eventLog");
@@ -200,6 +243,10 @@ function render() {
 $("startRoundBtn").onclick = async () => {
   const r = state.room;
   const pCount = Object.keys(r.players).length;
+  if (pCount < 2) {
+    await addLog("Need at least 2 players to start.", "sys");
+    return;
+  }
   const pot = (pCount - 1) * r.baseShare;
 
   if (r.round === 1) {
@@ -227,7 +274,9 @@ $("startRoundBtn").onclick = async () => {
 
 // SUBMIT BID
 $("submitBidBtn").onclick = async () => {
-  const bid = Math.max(0, parseInt($("bidInput").value, 10) || 0);
+  const maxBid = state.room.baseShare - 1;
+  const bid = Math.min(maxBid, Math.max(0, parseInt($("bidInput").value, 10) || 0));
+  $("bidInput").value = bid;
   await update(ref(db, `rooms/${state.roomCode}`), {
     [`bids/${state.playerId}`]: bid,
     [`players/${state.playerId}/hasBid`]: true
@@ -241,6 +290,7 @@ $("revealBtn").onclick = async () => {
   const aliveIds = Object.keys(r.players).filter(id => r.players[id].status === "ALIVE");
 
   if (aliveIds.length === 0) {
+    await update(ref(db, `rooms/${state.roomCode}`), { status: "ENDED", bidDeadline: 0 });
     await addLog("No ALIVE players left. Circle ended.", "win");
     return;
   }
@@ -250,12 +300,12 @@ $("revealBtn").onclick = async () => {
   const bidSummary = [];
 
   aliveIds.forEach(id => {
-    const b = bids[id] ?? 0;
+    const b = Math.min(bids[id] ?? 0, r.baseShare - 1);
     bidSummary.push(`${r.players[id].name}:${b}`);
     if (b > highBid) { highBid = b; winnerId = id; }
   });
 
-  const updates = { status: "REVEAL", bidDeadline: 0 };
+  const updates = { status: aliveIds.length === 1 ? "ENDED" : "REVEAL", bidDeadline: 0 };
   let pot = 0;
   const alivePay = Math.max(0, r.baseShare - highBid);
   const deadPay = r.baseShare;
@@ -282,12 +332,13 @@ $("revealBtn").onclick = async () => {
 
   await update(ref(db, `rooms/${state.roomCode}`), updates);
   await addLog(`ROUND ${r.round} RESULT: ${r.players[winnerId].name} won (${highBid} THB bid) -> Pot: ${pot} THB!`, "win");
+  if (aliveIds.length === 1) await addLog("Every hand has been paid out. Circle ended.", "win");
 };
 
 // NEXT ROUND (WITH 60s COUNTDOWN)
 $("nextRoundBtn").onclick = async () => {
   const r = state.room;
-  const deadline = Date.now() + BID_SECONDS * 1000;
+  const deadline = now() + BID_SECONDS * 1000;
   await update(ref(db, `rooms/${state.roomCode}`), {
     round: r.round + 1,
     status: "BIDDING",
@@ -340,7 +391,7 @@ $("auditBtn").onclick = async () => {
     await triggerAlert("AUDIT EXPOSED FRAUD!", `Caught phantom player(s): ${names}! The Organizer's Rep is now 0.`);
   } else {
     await update(ref(db, `rooms/${state.roomCode}/players/${state.playerId}`), {
-      rep: Math.max(0, (r.players[state.playerId].rep || 100) - 20)
+      rep: Math.max(0, (r.players[state.playerId].rep ?? 100) - 20)
     });
     await addLog(`${r.players[state.playerId].name} called an audit... CLEAN LEDGER (-20 Rep).`, "sys");
   }
@@ -366,7 +417,7 @@ $("policeBtn").onclick = async () => {
     await triggerAlert("POLICE RAID!", `Officers froze the ledger and flagged: ${names}!`);
   } else {
     await update(ref(db, `rooms/${state.roomCode}/players/${state.playerId}`), {
-      rep: Math.max(0, (r.players[state.playerId].rep || 100) - 30)
+      rep: Math.max(0, (r.players[state.playerId].rep ?? 100) - 30)
     });
     await addLog(`${r.players[state.playerId].name} called the cops on a clean circle (-30 Rep).`, "sys");
   }
