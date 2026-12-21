@@ -174,8 +174,16 @@ function render() {
     $("myStats").textContent = `YOU: ${me.name} | ${me.status} | CASH: ${me.cash} THB | REP: ${me.rep}`;
     const timeLeft = r.bidDeadline ? r.bidDeadline - now() : 1;
     $("bidStatusMsg").textContent = me.hasBid ? "Sealed bid locked in." : "";
-    $("submitBidBtn").disabled = !(r.status === "BIDDING" && me.status === "ALIVE" && !me.hasBid && timeLeft > 0);
-    $("fleeBtn").disabled = (me.status !== "DEAD" || me.cash <= 0);
+    const lowRep = (me.rep ?? 100) < 50;
+    $("submitBidBtn").disabled = !(r.status === "BIDDING" && me.status === "ALIVE" && !me.hasBid && timeLeft > 0 && !lowRep);
+    const live = r.status === "BIDDING" || r.status === "REVEAL";
+    const here = me.status === "ALIVE" || me.status === "DEAD";
+    $("bribeBtn").disabled = !(live && here && !state.isOrg && me.bribedRound !== r.round && (me.rep ?? 100) < 100);
+    $("policeBtn").disabled = !(live && here && !me.calledPolice);
+    $("sharkBtn").disabled = !(live && me.status === "ALIVE" && !me.debt);
+    if (lowRep && me.status === "ALIVE") $("myStats").textContent += " | REP TOO LOW TO BID";
+    if (me.debt) $("myStats").textContent += ` | DEBT: ${me.debt} THB`;
+    $("fleeBtn").disabled = (r.status === "ENDED" || me.status !== "DEAD" || me.cash <= 0);
   }
 
   // Live Players Table
@@ -295,31 +303,43 @@ $("revealBtn").onclick = async () => {
     return;
   }
 
-  let winnerId = null;
-  let highBid = -1;
-  const bidSummary = [];
-
-  aliveIds.forEach(id => {
-    const b = Math.min(bids[id] ?? 0, r.baseShare - 1);
-    bidSummary.push(`${r.players[id].name}:${b}`);
-    if (b > highBid) { highBid = b; winnerId = id; }
-  });
+  // Highest bid wins; ties are drawn at random
+  const bidOf = id => Math.min((r.bids || {})[id] ?? 0, r.baseShare - 1);
+  const highBid = Math.max(...aliveIds.map(bidOf));
+  const top = aliveIds.filter(id => bidOf(id) === highBid);
+  const bidSummary = aliveIds.map(id => `${r.players[id].name}:${bidOf(id)}`);
+  const winnerId = top[Math.floor(Math.random() * top.length)];
 
   const updates = { status: aliveIds.length === 1 ? "ENDED" : "REVEAL", bidDeadline: 0 };
   let pot = 0;
   const alivePay = Math.max(0, r.baseShare - highBid);
   const deadPay = r.baseShare;
+  const cash = {};
+  const add = (id, amount) => { cash[id] = (cash[id] ?? r.players[id].cash ?? 0) + amount; };
+  const gone = p => p.status === "FLED" || p.status === "BUSTED";
 
   Object.entries(r.players).forEach(([id, p]) => {
-    updates[`players/${id}/hasBid`] = false;
-    if (id === winnerId || p.status === "FLED" || p.status === "BUSTED") return;
-    const pay = p.status === "DEAD" ? deadPay : alivePay;
+    if (id === winnerId) return;
+    let payer = id;
+    if (gone(p)) {
+      // The organizer covers hands that ran, unless the organizer ran too
+      if (gone(r.players[r.organizer])) return;
+      payer = r.organizer;
+    }
+    const pay = p.status === "ALIVE" ? alivePay : deadPay;
     pot += pay;
-    updates[`players/${id}/cash`] = (p.cash || 0) - pay;
+    add(payer, -pay);
   });
 
+  const winner = r.players[winnerId];
   updates[`players/${winnerId}/status`] = "DEAD";
-  updates[`players/${winnerId}/cash`] = (r.players[winnerId].cash || 0) + pot;
+  if (winner.isPhantom) {
+    add(r.organizer, pot); // the ghost's pot goes to whoever invented it
+  } else {
+    add(winnerId, pot - (winner.debt || 0));
+    updates[`players/${winnerId}/debt`] = 0;
+  }
+  Object.entries(cash).forEach(([id, v]) => { updates[`players/${id}/cash`] = v; });
   updates[`history/r${r.round}`] = {
     round: r.round,
     winner: r.players[winnerId].name,
@@ -351,7 +371,7 @@ $("nextRoundBtn").onclick = async () => {
 // CHAOS: FLEE TO LAOS
 $("fleeBtn").onclick = async () => {
   const me = state.room.players[state.playerId];
-  const caught = Math.random() < 0.4;
+  const caught = Math.random() < Math.max(0.1, (100 - (me.rep ?? 100)) / 100); // low Rep, worse odds
   if (caught) {
     await update(ref(db, `rooms/${state.roomCode}/players/${state.playerId}`), { status: "BUSTED", cash: 0, rep: 0 });
     await addLog(`${me.name} tried to FLEE TO LAOS... BUSTED at Nong Khai! Lost all cash.`, "chaos");
@@ -387,6 +407,7 @@ $("auditBtn").onclick = async () => {
   if (ghosts.length > 0) {
     const names = ghosts.map(([_, p]) => p.name).join(", ");
     await update(ref(db, `rooms/${state.roomCode}/players/${r.organizer}`), { rep: 0 });
+    await update(ref(db, `rooms/${state.roomCode}/players`), Object.fromEntries(ghosts.map(([id]) => [id, null])));
     await addLog(`AUDIT SUCCESS! Phantom player(s) exposed: ${names}. Organizer busted!`, "chaos");
     await triggerAlert("AUDIT EXPOSED FRAUD!", `Caught phantom player(s): ${names}! The Organizer's Rep is now 0.`);
   } else {
@@ -397,40 +418,48 @@ $("auditBtn").onclick = async () => {
   }
 };
 
-// CHAOS: BRIBE ORGANIZER
+// Game rules
+const BRIBE = 300, LOAN = 1000, LOAN_REPAY = 1300, MIN_BID_REP = 50;
+const myRef = () => ref(db, `rooms/${state.roomCode}/players/${state.playerId}`);
+
+// BRIBE: paid to the organizer, once per round
 $("bribeBtn").onclick = async () => {
-  const me = state.room.players[state.playerId];
-  await update(ref(db, `rooms/${state.roomCode}/players/${state.playerId}`), {
-    cash: (me.cash || 0) - 300,
-    rep: Math.min(100, (me.rep || 0) + 25)
+  const r = state.room;
+  const me = r.players[state.playerId];
+  await update(ref(db, `rooms/${state.roomCode}/players`), {
+    [`${state.playerId}/cash`]: (me.cash || 0) - BRIBE,
+    [`${state.playerId}/rep`]: Math.min(100, (me.rep ?? 100) + 25),
+    [`${state.playerId}/bribedRound`]: r.round,
+    [`${r.organizer}/cash`]: (r.players[r.organizer].cash || 0) + BRIBE
   });
-  await addLog(`${me.name} slipped 300 THB under the table to buy goodwill (+25 Rep).`, "win");
+  await addLog(`${me.name} slipped ${BRIBE} THB to the organizer (+25 Rep).`, "win");
 };
 
-// CHAOS: CALL POLICE
+// CALL POLICE: once per player. A real report freezes the circle.
 $("policeBtn").onclick = async () => {
-  const r = state.room;
-  const criminals = Object.values(r.players).filter(p => p.status === "FLED" || p.isPhantom);
+  const me = state.room.players[state.playerId];
+  const criminals = Object.values(state.room.players).filter(p => p.status === "FLED" || p.isPhantom);
   if (criminals.length > 0) {
     const names = criminals.map(c => c.name).join(", ");
-    await addLog(`POLICE RAID! Warrants issued for: ${names}!`, "chaos");
+    await update(myRef(), { calledPolice: true });
+    await update(ref(db, `rooms/${state.roomCode}`), { status: "ENDED", bidDeadline: 0 });
+    await addLog(`POLICE RAID! Ledger frozen. Warrants issued for: ${names}!`, "chaos");
     await triggerAlert("POLICE RAID!", `Officers froze the ledger and flagged: ${names}!`);
   } else {
-    await update(ref(db, `rooms/${state.roomCode}/players/${state.playerId}`), {
-      rep: Math.max(0, (r.players[state.playerId].rep ?? 100) - 30)
-    });
-    await addLog(`${r.players[state.playerId].name} called the cops on a clean circle (-30 Rep).`, "sys");
+    await update(myRef(), { calledPolice: true, rep: Math.max(0, (me.rep ?? 100) - 30) });
+    await addLog(`${me.name} called the cops on a clean circle (-30 Rep).`, "sys");
   }
 };
 
-// CHAOS: LOAN SHARK
+// LOAN SHARK: one debt at a time, taken out of your next pot
 $("sharkBtn").onclick = async () => {
   const me = state.room.players[state.playerId];
-  await update(ref(db, `rooms/${state.roomCode}/players/${state.playerId}`), {
-    cash: (me.cash || 0) + 1000,
-    rep: Math.max(0, (me.rep || 0) - 30)
+  await update(myRef(), {
+    cash: (me.cash || 0) + LOAN,
+    debt: LOAN_REPAY,
+    rep: Math.max(0, (me.rep ?? 100) - 30)
   });
-  await addLog(`${me.name} borrowed 1,000 THB from a Loan Shark (+1000 THB, -30 Rep).`, "chaos");
+  await addLog(`${me.name} borrowed ${LOAN} THB from a Loan Shark. Owes ${LOAN_REPAY} (-30 Rep).`, "chaos");
 };
 
 // WHISPER / BLUFF
