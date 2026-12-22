@@ -30,8 +30,18 @@ const TAKEOVER_MS = 30000;      // after the deadline, any player may trigger th
 const state = {
   roomCode: null, playerId: null, isOrg: false, room: null, lastAlertId: null,
   timerInt: null, unsubRoom: null, unsubConn: null, revealingRound: null,
-  dismissed: new Set()
+  dismissed: new Set(), busy: new Set()
 };
+
+async function withGuard(key, fn) {
+  if (state.busy.has(key)) return;
+  state.busy.add(key);
+  try {
+    await fn();
+  } finally {
+    state.busy.delete(key);
+  }
+}
 
 const $ = id => document.getElementById(id);
 const uid = () => "p_" + Math.random().toString(36).slice(2, 8);
@@ -43,10 +53,10 @@ const isLive = r => r.status === "BIDDING" || r.status === "REVEAL" || r.status 
 const inGame = p => p.status === "ALIVE" || p.status === "DEAD";
 
 async function addLog(text, type = "sys") {
-  await push(ref(db, `rooms/${state.roomCode}/log`), { text, type, ts: Date.now() });
+  await push(ref(db, `rooms/${state.roomCode}/log`), { text, type, ts: now() });
 }
 async function triggerAlert(title, body) {
-  await set(ref(db, `rooms/${state.roomCode}/alert`), { id: Date.now(), title, body });
+  await set(ref(db, `rooms/${state.roomCode}/alert`), { id: now(), title, body });
 }
 async function endRoom(reason) {
   await update(roomRef(), { status: "ENDED", bidDeadline: 0, endReason: reason });
@@ -124,9 +134,11 @@ function maybeAutoReveal(r) {
 }
 
 // CREATE ROOM
-$("createBtn").onclick = async () => {
+$("createBtn").onclick = () => withGuard("create", async () => {
   const name = $("playerName").value.trim() || "Boss";
-  const baseShare = parseInt($("baseShareInput").value, 10) || 1000;
+  const parsed = parseInt($("baseShareInput").value, 10);
+  const baseShare = Math.max(100, Number.isFinite(parsed) ? parsed : 1000);
+  $("baseShareInput").value = baseShare;
   const roomCode = genCode();
   const playerId = uid();
 
@@ -142,20 +154,27 @@ $("createBtn").onclick = async () => {
     },
     bids: {},
     history: {},
-    log: { init: { text: `Room ${roomCode} opened by ${name} (Base: ${baseShare} THB).`, type: "sys", ts: Date.now() } }
+    log: { init: { text: `Room ${roomCode} opened by ${name} (Base: ${baseShare} THB).`, type: "sys", ts: now() } }
   });
 
   enterRoom(roomCode, playerId, true);
-};
+});
 
 // JOIN ROOM
-$("joinBtn").onclick = async () => {
+$("joinBtn").onclick = () => withGuard("join", async () => {
   const name = $("playerName").value.trim() || "Player";
   const roomCode = $("roomCodeInput").value.trim().toUpperCase();
   if (roomCode.length !== 4) { $("lobbyError").textContent = "Enter a 4-letter room code."; return; }
 
   const snap = await get(ref(db, `rooms/${roomCode}`));
   if (!snap.exists()) { $("lobbyError").textContent = "Room not found."; return; }
+  const room = snap.val();
+  if (room.status !== "LOBBY") {
+    $("lobbyError").textContent = room.status === "ENDED"
+      ? "That circle has already ended."
+      : "That circle is already in progress.";
+    return;
+  }
 
   const playerId = uid();
   await set(ref(db, `rooms/${roomCode}/players/${playerId}`), {
@@ -163,8 +182,8 @@ $("joinBtn").onclick = async () => {
   });
   state.roomCode = roomCode;
   await addLog(`${name} joined the circle.`, "sys");
-  enterRoom(roomCode, playerId, snap.val().organizer === playerId);
-};
+  enterRoom(roomCode, playerId, room.organizer === playerId);
+});
 
 function enterRoom(roomCode, playerId, isOrg) {
   state.unsubRoom?.();
@@ -206,6 +225,7 @@ function exitToLobby(msg = "") {
     timerInt: null, unsubRoom: null, unsubConn: null, revealingRound: null
   });
   state.dismissed.clear();
+  state.busy.clear();
   $("gameView").classList.add("hidden");
   $("lobbyView").classList.remove("hidden");
   $("organizerControls").classList.add("hidden");
@@ -223,8 +243,9 @@ async function leaveRoom() {
   if (!r || !me) { exitToLobby(); return; }
 
   const live = isLive(r) && inGame(me);
-  if (live) {
-    const msg = state.isOrg
+  const orgLeavingLive = state.isOrg && isLive(r);
+  if (orgLeavingLive || live) {
+    const msg = orgLeavingLive
       ? "You are the organizer. Leaving now ends the circle for everyone. Leave?"
       : "Leaving mid-game counts as quitting: your Rep goes to 0 and the organizer covers your share. Leave?";
     if (!confirm(msg)) return;
@@ -234,9 +255,14 @@ async function leaveRoom() {
   state.unsubRoom = null;
   try {
     onDisconnect(playerRef()).cancel();
-    if (live && state.isOrg) {
-      await update(playerRef(), { status: "ABANDONED", rep: 0, online: false });
-      await addLog(`${me.name} (Organizer) ABANDONED the circle with everyone's money.`, "chaos");
+    if (orgLeavingLive) {
+      if (inGame(me)) {
+        await update(playerRef(), { status: "ABANDONED", rep: 0, online: false });
+        await addLog(`${me.name} (Organizer) ABANDONED the circle with everyone's money.`, "chaos");
+      } else {
+        await update(playerRef(), { online: false });
+        await addLog(`${me.name} (Organizer) left the circle. Game ended.`, "chaos");
+      }
       await endRoom("organizer-left");
     } else if (live) {
       await update(playerRef(), { status: "ABANDONED", rep: 0, hasBid: false, online: false });
@@ -373,7 +399,7 @@ function renderOverlay(r, me) {
       .map(([id, p]) => ({ id, p, net: (p.cash || 0) - (p.debt || 0) }))
       .sort((a, b) => b.net - a.net)
       .forEach(({ id, p, net }) => {
-        let verdict = net > 0 ? "walked away ahead" : (net < 0 ? "у разбитого корыта" : "broke even");
+        let verdict = net > 0 ? "walked away ahead" : (net < 0 ? "left in the red" : "broke even");
         if (p.status === "FLED") verdict = "FUGITIVE";
         if (p.status === "BUSTED") verdict = "JAILED";
         if (p.status === "ABANDONED") verdict = "QUIT";
@@ -396,7 +422,7 @@ function render() {
 
   $("uiRound").textContent = r.round;
   $("uiBase").textContent = r.baseShare;
-  $("bidInput").max = r.baseShare - 1;
+  $("bidInput").max = Math.max(0, r.baseShare - 1);
   $("uiStatus").textContent = r.status;
   $("topBadges").innerHTML = `<span class="badge amber">ROOM: ${state.roomCode}</span> <span class="badge">${state.isOrg ? "ORGANIZER" : "MEMBER"}</span>`;
 
@@ -408,9 +434,13 @@ function render() {
     $("submitBidBtn").disabled = !(r.status === "BIDDING" && me.status === "ALIVE" && !me.hasBid && timeLeft > 0 && !lowRep);
     const live = isLive(r);
     const here = inGame(me);
+    $("auditBtn").disabled = !(live && here);
     $("bribeBtn").disabled = !(live && here && !state.isOrg && me.bribedRound !== r.round && (me.rep ?? 100) < 100);
     $("policeBtn").disabled = !(live && here && !me.calledPolice);
     $("sharkBtn").disabled = !(live && me.status === "ALIVE" && !me.debt);
+    const canChat = r.status !== "ENDED" && here;
+    $("whisperBtn").disabled = !canChat;
+    $("whisperInput").disabled = !canChat;
     if (lowRep && me.status === "ALIVE") $("myStats").textContent += " | REP TOO LOW TO BID";
     if (me.debt) $("myStats").textContent += ` | DEBT: ${me.debt} THB`;
     $("fleeBtn").disabled = (r.status === "ENDED" || me.status !== "DEAD" || me.cash <= 0);
@@ -456,6 +486,7 @@ function render() {
   $("revealBtn").disabled = r.status !== "BIDDING";
   $("nextRoundBtn").disabled = r.status !== "REVEAL";
   $("phantomBtn").disabled = r.status === "ENDED";
+  $("fakeBidBtn").disabled = r.status !== "BIDDING";
   $("kickBtn").disabled = !isLive(r);
   $("newCircleBtn").disabled = r.status !== "ENDED";
 
@@ -517,15 +548,20 @@ $("startRoundBtn").onclick = async () => {
 };
 
 // SUBMIT BID
-$("submitBidBtn").onclick = async () => {
-  const maxBid = state.room.baseShare - 1;
+$("submitBidBtn").onclick = () => withGuard("bid", async () => {
+  const r = state.room;
+  const me = r?.players?.[state.playerId];
+  if (!r || !me || r.status !== "BIDDING" || me.status !== "ALIVE" || me.hasBid) return;
+  if ((me.rep ?? 100) < MIN_BID_REP) return;
+  if (r.bidDeadline && r.bidDeadline <= now()) return;
+  const maxBid = Math.max(0, r.baseShare - 1);
   const bid = Math.min(maxBid, Math.max(0, parseInt($("bidInput").value, 10) || 0));
   $("bidInput").value = bid;
   await update(roomRef(), {
     [`bids/${state.playerId}`]: bid,
     [`players/${state.playerId}/hasBid`]: true
   });
-};
+});
 
 // REVEAL BIDS & PAYOUT
 // A transaction on the status makes sure only one client does the payout.
@@ -554,7 +590,8 @@ async function payoutRound() {
   }
 
   // Highest bid wins; ties are drawn at random
-  const bidOf = id => Math.min((r.bids || {})[id] ?? 0, r.baseShare - 1);
+  const maxBid = Math.max(0, r.baseShare - 1);
+  const bidOf = id => Math.min(Math.max(0, (r.bids || {})[id] ?? 0), maxBid);
   const highBid = Math.max(...aliveIds.map(bidOf));
   const top = aliveIds.filter(id => bidOf(id) === highBid);
   const bidSummary = aliveIds.map(id => `${r.players[id].name}:${bidOf(id)}`);
@@ -607,8 +644,9 @@ async function payoutRound() {
 }
 
 // NEXT ROUND (WITH 60s COUNTDOWN)
-$("nextRoundBtn").onclick = async () => {
+$("nextRoundBtn").onclick = () => withGuard("nextRound", async () => {
   const r = state.room;
+  if (!r || !state.isOrg || r.status !== "REVEAL") return;
   const anyAlive = Object.values(r.players).some(p => p.status === "ALIVE" && !p.isPhantom);
   if (!anyAlive) {
     await endRoom("empty");
@@ -625,11 +663,12 @@ $("nextRoundBtn").onclick = async () => {
   Object.entries(r.players).forEach(([id, p]) => { if (p.hasBid) updates[`players/${id}/hasBid`] = false; });
   await update(roomRef(), updates);
   await addLog(`--- ROUND ${r.round + 1} OPEN: 60s countdown started! ---`, "sys");
-};
+});
 
 // ORGANIZER: DROP HANDS THAT WENT OFFLINE
-$("kickBtn").onclick = async () => {
+$("kickBtn").onclick = () => withGuard("kick", async () => {
   const r = state.room;
+  if (!r || !state.isOrg || !isLive(r)) return;
   const t = now();
   const stale = Object.entries(r.players).filter(([id, p]) =>
     !p.isPhantom && id !== r.organizer && inGame(p) && p.online === false &&
@@ -646,11 +685,12 @@ $("kickBtn").onclick = async () => {
   });
   await update(ref(db, `rooms/${state.roomCode}/players`), u);
   await addLog(`${stale.map(([, p]) => p.name).join(", ")} dropped off the grid and left the circle. The organizer covers their share.`, "chaos");
-};
+});
 
 // ORGANIZER: NEW CIRCLE (same room, same people, clean slate)
-$("newCircleBtn").onclick = async () => {
+$("newCircleBtn").onclick = () => withGuard("newCircle", async () => {
   const r = state.room;
+  if (!r || !state.isOrg || r.status !== "ENDED") return;
   const u = {};
   Object.entries(r.players).forEach(([id, p]) => {
     if (p.isPhantom || p.status === "ABANDONED") { u[`players/${id}`] = null; return; }
@@ -663,16 +703,41 @@ $("newCircleBtn").onclick = async () => {
   Object.assign(u, {
     status: "LOBBY", round: 1, bidDeadline: 0, bids: null, history: null, alert: null, endReason: null,
     circle: (r.circle || 0) + 1,
-    log: { init: { text: `New circle opened (Base: ${r.baseShare} THB).`, type: "sys", ts: Date.now() } }
+    log: { init: { text: `New circle opened (Base: ${r.baseShare} THB).`, type: "sys", ts: now() } }
   });
   await update(roomRef(), u);
-};
+});
 $("endNewBtn").onclick = () => $("newCircleBtn").onclick();
 
+// Shared helper: remove phantom hands, zero organizer Rep, and fine organizer baseShare per ghost
+function applyPhantomPenalty(r, ghosts, callerId, addCash, u) {
+  const names = ghosts.map(([, p]) => p.name).join(", ");
+  const fine = ghosts.length * r.baseShare;
+  const org = r.players[r.organizer];
+  ghosts.forEach(([id]) => { u[id] = null; });
+  if (org) u[`${r.organizer}/rep`] = 0;
+
+  const victims = Object.entries(r.players).filter(([id, p]) => !p.isPhantom && inGame(p) && id !== r.organizer);
+  const orgBustedNow = u[`${r.organizer}/status`] === "BUSTED";
+  if (org && !orgBustedNow && victims.length > 0) {
+    const share = Math.floor(fine / victims.length);
+    const rest = fine - share * victims.length;
+    const remTarget = victims.some(([id]) => id === callerId) ? callerId : victims[0][0];
+    addCash(r.organizer, -fine);
+    victims.forEach(([id]) => {
+      addCash(id, share + (id === remTarget ? rest : 0));
+    });
+    return { names, fine, split: true };
+  }
+  if (org && !orgBustedNow) addCash(r.organizer, -fine);
+  return { names, fine: orgBustedNow ? 0 : fine, split: false };
+}
+
 // CHAOS: FLEE TO LAOS
-$("fleeBtn").onclick = async () => {
+$("fleeBtn").onclick = () => withGuard("flee", async () => {
   const r = state.room;
-  const me = r.players[state.playerId];
+  const me = r?.players?.[state.playerId];
+  if (!r || !me || r.status === "ENDED" || me.status !== "DEAD" || (me.cash || 0) <= 0) return;
   const caught = Math.random() < Math.max(0.1, (100 - (me.rep ?? 100)) / 100); // low Rep, worse odds
   if (caught) {
     await update(playerRef(), { status: "BUSTED", cash: 0, rep: 0 });
@@ -683,10 +748,12 @@ $("fleeBtn").onclick = async () => {
     await addLog(`${me.name} FLED TO LAOS with ${me.cash} THB! Circle is short a payer.`, "chaos");
     await triggerAlert("ESCAPED TO LAOS!", `${me.name} crossed the Mekong with ${me.cash} THB! The circle is in trouble!`);
   }
-};
+});
 
 // CHAOS: PHANTOM PLAYER (ORG)
-$("phantomBtn").onclick = async () => {
+$("phantomBtn").onclick = () => withGuard("phantom", async () => {
+  const r = state.room;
+  if (!r || !state.isOrg || r.status === "ENDED") return;
   const fakeId = "ghost_" + Math.random().toString(36).slice(2, 6);
   const fakeNames = ["Uncle_Fake", "Ghost_Noi", "Phantom_Ek", "Shadow_Bea"];
   const name = fakeNames[Math.floor(Math.random() * fakeNames.length)];
@@ -694,36 +761,48 @@ $("phantomBtn").onclick = async () => {
     name, status: "ALIVE", cash: 0, rep: 50, hasBid: false, isPhantom: true
   });
   await addLog(`${name} joined the circle.`, "sys");
-};
+});
 
 // CHAOS: FAKE BID RUMOR (ORG)
-$("fakeBidBtn").onclick = async () => {
+$("fakeBidBtn").onclick = () => withGuard("fakeBid", async () => {
+  const r = state.room;
+  if (!r || !state.isOrg || r.status !== "BIDDING") return;
   const fakeAmount = Math.floor(Math.random() * 250 + 150);
   await addLog(`[RUMOR] Organizer whispers: "Someone just privately bid ~${fakeAmount} THB..."`, "chaos");
-};
+});
 
 // CHAOS: AUDIT LEDGER
-$("auditBtn").onclick = async () => {
+$("auditBtn").onclick = () => withGuard("audit", async () => {
   const r = state.room;
+  const me = r?.players?.[state.playerId];
+  if (!r || !me || !isLive(r) || !inGame(me)) return;
   const ghosts = Object.entries(r.players).filter(([_, p]) => p.isPhantom);
   if (ghosts.length > 0) {
-    const names = ghosts.map(([_, p]) => p.name).join(", ");
-    await update(ref(db, `rooms/${state.roomCode}/players/${r.organizer}`), { rep: 0 });
-    await update(ref(db, `rooms/${state.roomCode}/players`), Object.fromEntries(ghosts.map(([id]) => [id, null])));
-    await addLog(`AUDIT SUCCESS! Phantom player(s) exposed: ${names}. Organizer busted!`, "chaos");
-    await triggerAlert("AUDIT EXPOSED FRAUD!", `Caught phantom player(s): ${names}! The Organizer's Rep is now 0.`);
+    const u = {};
+    const cash = {};
+    const addCash = (id, delta) => { cash[id] = (cash[id] ?? r.players[id]?.cash ?? 0) + delta; };
+    const { names, fine, split } = applyPhantomPenalty(r, ghosts, state.playerId, addCash, u);
+    Object.entries(cash).forEach(([id, v]) => { u[`${id}/cash`] = v; });
+    await update(ref(db, `rooms/${state.roomCode}/players`), u);
+    const fineText = split
+      ? ` Organizer fined ${fine} THB (split among members) and Rep dropped to 0.`
+      : ` Organizer fined ${fine} THB and Rep dropped to 0.`;
+    await addLog(`AUDIT SUCCESS! Phantom player(s) exposed: ${names}.${fineText}`, "chaos");
+    await triggerAlert("AUDIT EXPOSED FRAUD!", `Caught phantom player(s): ${names}!${fineText}`);
   } else {
     await update(playerRef(), {
-      rep: Math.max(0, (r.players[state.playerId].rep ?? 100) - 20)
+      rep: Math.max(0, (me.rep ?? 100) - 20)
     });
-    await addLog(`${r.players[state.playerId].name} called an audit... CLEAN LEDGER (-20 Rep).`, "sys");
+    await addLog(`${me.name} called an audit... CLEAN LEDGER (-20 Rep).`, "sys");
   }
-};
+});
 
 // BRIBE: paid to the organizer, once per round
-$("bribeBtn").onclick = async () => {
+$("bribeBtn").onclick = () => withGuard("bribe", async () => {
   const r = state.room;
-  const me = r.players[state.playerId];
+  const me = r?.players?.[state.playerId];
+  if (!r || !me || !isLive(r) || !inGame(me) || state.isOrg) return;
+  if (me.bribedRound === r.round || (me.rep ?? 100) >= 100) return;
   await update(ref(db, `rooms/${state.roomCode}/players`), {
     [`${state.playerId}/cash`]: (me.cash || 0) - BRIBE,
     [`${state.playerId}/rep`]: Math.min(100, (me.rep ?? 100) + 25),
@@ -731,14 +810,15 @@ $("bribeBtn").onclick = async () => {
     [`${r.organizer}/cash`]: (r.players[r.organizer].cash || 0) + BRIBE
   });
   await addLog(`${me.name} slipped ${BRIBE} THB to the organizer (+25 Rep).`, "win");
-};
+});
 
 // CALL POLICE: once per player.
 // A fugitive can only be caught in the round they fled; their cash is split among the hands still in.
-// Phantoms are removed and the organizer's Rep drops to 0.
-$("policeBtn").onclick = async () => {
+// Phantoms are removed, the organizer's Rep drops to 0, and they are fined baseShare per phantom.
+$("policeBtn").onclick = () => withGuard("police", async () => {
   const r = state.room;
-  const me = r.players[state.playerId];
+  const me = r?.players?.[state.playerId];
+  if (!r || !me || !isLive(r) || !inGame(me) || me.calledPolice) return;
   const entries = Object.entries(r.players);
   const fugitives = entries.filter(([_, p]) => p.status === "FLED" && p.fledRound === r.round);
   const ghosts = entries.filter(([_, p]) => p.isPhantom);
@@ -756,53 +836,67 @@ $("policeBtn").onclick = async () => {
   }
 
   const u = { [`${state.playerId}/calledPolice`]: true };
-  const caught = [];
+  const cash = {};
+  const addCash = (id, delta) => { cash[id] = (cash[id] ?? r.players[id]?.cash ?? 0) + delta; };
+  const logs = [];
+  const alerts = [];
 
   if (fugitives.length > 0) {
     const seized = fugitives.reduce((sum, [_, p]) => sum + Math.max(0, p.cash || 0), 0);
     const receivers = entries.filter(([_, p]) => !p.isPhantom && inGame(p));
-    const share = Math.floor(seized / receivers.length);
-    const rest = seized - share * receivers.length;
+    const caught = [];
     fugitives.forEach(([id, p]) => {
       u[`${id}/status`] = "BUSTED";
       u[`${id}/cash`] = 0;
       u[`${id}/rep`] = 0;
       caught.push(p.name);
     });
-    receivers.forEach(([id, p]) => {
-      u[`${id}/cash`] = (p.cash || 0) + share + (id === state.playerId ? rest : 0);
-    });
-    await update(ref(db, `rooms/${state.roomCode}/players`), u);
-    await addLog(`POLICE RAID! ${caught.join(", ")} caught at the border. ${seized} THB seized and split among the remaining hands.`, "chaos");
-    await triggerAlert("BORDER RAID!", `${caught.join(", ")} caught with the loot. ${seized} THB split among the players left.`);
+    if (receivers.length > 0) {
+      const share = Math.floor(seized / receivers.length);
+      const rest = seized - share * receivers.length;
+      receivers.forEach(([id]) => {
+        addCash(id, share + (id === state.playerId ? rest : 0));
+      });
+    }
+    logs.push(`POLICE RAID! ${caught.join(", ")} caught at the border. ${seized} THB seized and split among the remaining hands.`);
+    alerts.push(`${caught.join(", ")} caught with the loot (${seized} THB split among players left).`);
   }
 
   if (ghosts.length > 0) {
-    const names = ghosts.map(([_, p]) => p.name).join(", ");
-    const g = { [`${state.playerId}/calledPolice`]: true, [`${r.organizer}/rep`]: 0 };
-    ghosts.forEach(([id]) => { g[id] = null; });
-    await update(ref(db, `rooms/${state.roomCode}/players`), g);
-    await addLog(`POLICE found phantom hand(s): ${names}. Organizer's Rep is now 0.`, "chaos");
-    if (fugitives.length === 0) await triggerAlert("POLICE RAID!", `Officers exposed phantom hand(s): ${names}. The Organizer's Rep is now 0.`);
+    const { names, fine, split } = applyPhantomPenalty(r, ghosts, state.playerId, addCash, u);
+    const fineText = fine > 0
+      ? ` Organizer fined ${fine} THB${split ? " (split among members)" : ""} and Rep is now 0.`
+      : " Organizer's Rep is now 0.";
+    logs.push(`POLICE found phantom hand(s): ${names}.${fineText}`);
+    alerts.push(`Officers exposed phantom hand(s): ${names}.${fineText}`);
   }
-};
+
+  Object.entries(cash).forEach(([id, v]) => { u[`${id}/cash`] = v; });
+  await update(ref(db, `rooms/${state.roomCode}/players`), u);
+  for (const msg of logs) await addLog(msg, "chaos");
+  await triggerAlert(fugitives.length > 0 ? "BORDER RAID!" : "POLICE RAID!", alerts.join(" "));
+});
 
 // LOAN SHARK: one debt at a time, taken out of your next pot
-$("sharkBtn").onclick = async () => {
-  const me = state.room.players[state.playerId];
+$("sharkBtn").onclick = () => withGuard("shark", async () => {
+  const r = state.room;
+  const me = r?.players?.[state.playerId];
+  if (!r || !me || !isLive(r) || me.status !== "ALIVE" || me.debt) return;
   await update(playerRef(), {
     cash: (me.cash || 0) + LOAN,
     debt: LOAN_REPAY,
     rep: Math.max(0, (me.rep ?? 100) - 30)
   });
   await addLog(`${me.name} borrowed ${LOAN} THB from a Loan Shark. Owes ${LOAN_REPAY} (-30 Rep).`, "chaos");
-};
+});
 
 // WHISPER / BLUFF
-$("whisperBtn").onclick = async () => {
+$("whisperBtn").onclick = () => withGuard("whisper", async () => {
+  const r = state.room;
+  const me = r?.players?.[state.playerId];
+  if (!r || !me || r.status === "ENDED" || !inGame(me)) return;
   const msg = $("whisperInput").value.trim();
   if (!msg) return;
-  const me = state.room.players[state.playerId];
   await addLog(`[${me.name}]: "${msg}"`, "sys");
   $("whisperInput").value = "";
-};
+});
