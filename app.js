@@ -1,6 +1,6 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
 import {
-  getDatabase, ref, set, get, push, update, onValue
+  getDatabase, ref, set, get, push, update, onValue, runTransaction, onDisconnect, serverTimestamp
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js";
 
 const firebaseConfig = {
@@ -21,12 +21,26 @@ let clockOffset = 0;
 onValue(ref(db, ".info/serverTimeOffset"), snap => { clockOffset = snap.val() || 0; });
 const now = () => Date.now() + clockOffset;
 
+// Game constants
 const BID_SECONDS = 60;
-const state = { roomCode: null, playerId: null, isOrg: false, room: null, lastAlertId: null, timerInt: null };
+const BRIBE = 300, LOAN = 1000, LOAN_REPAY = 1300, MIN_BID_REP = 50;
+const OFFLINE_KICK_MS = 60000;  // organizer may drop a hand that has been offline this long
+const TAKEOVER_MS = 30000;      // after the deadline, any player may trigger the reveal
+
+const state = {
+  roomCode: null, playerId: null, isOrg: false, room: null, lastAlertId: null,
+  timerInt: null, unsubRoom: null, unsubConn: null, revealingRound: null,
+  dismissed: new Set()
+};
 
 const $ = id => document.getElementById(id);
 const uid = () => "p_" + Math.random().toString(36).slice(2, 8);
 const genCode = () => Math.random().toString(36).slice(2, 6).toUpperCase();
+const roomRef = () => ref(db, `rooms/${state.roomCode}`);
+const playerRef = (id = state.playerId) => ref(db, `rooms/${state.roomCode}/players/${id}`);
+const isGone = p => p.status === "FLED" || p.status === "BUSTED" || p.status === "ABANDONED";
+const isLive = r => r.status === "BIDDING" || r.status === "REVEAL" || r.status === "REVEALING";
+const inGame = p => p.status === "ALIVE" || p.status === "DEAD";
 
 async function addLog(text, type = "sys") {
   await push(ref(db, `rooms/${state.roomCode}/log`), { text, type, ts: Date.now() });
@@ -34,12 +48,43 @@ async function addLog(text, type = "sys") {
 async function triggerAlert(title, body) {
   await set(ref(db, `rooms/${state.roomCode}/alert`), { id: Date.now(), title, body });
 }
+async function endRoom(reason) {
+  await update(roomRef(), { status: "ENDED", bidDeadline: 0, endReason: reason });
+}
 
 $("closeAlertBtn").onclick = () => {
   $("alertModal").style.display = "none";
 };
 
-// COUNTDOWN LOOP
+// ASCII ART
+const ART = {
+  FLED: String.raw`
+           |\
+           | \          $ $ $
+      _____|__\_____
+      \  LAO-BOUND  /
+ ~~~~~~\____________/~~~~~~~~~~~
+  ~  ~  ~  ~  ~  ~  ~  ~  ~  ~
+ THAILAND <--- MEKONG ---> LAOS`,
+  BUSTED: String.raw`
+ ||  ||  ||  ||  ||  ||  ||
+ ||  ||  ||  ||  ||  ||  ||
+ ||      NONG KHAI       ||
+ ||      POLICE STN      ||
+ ||  ||  ||  ||  ||  ||  ||
+ ||  ||  ||  ||  ||  ||  ||
+ ===========================`,
+  ABANDONED: String.raw`
+   +----------+
+   |   EXIT   |  ---->  ...
+   +----------+`,
+  ENDED: String.raw`
+ +----------------------------+
+ |   G A M E      O V E R     |
+ +----------------------------+`
+};
+
+// COUNTDOWN LOOP + AUTO REVEAL
 function startTimerLoop() {
   if (state.timerInt) clearInterval(state.timerInt);
   state.timerInt = setInterval(() => {
@@ -57,9 +102,25 @@ function startTimerLoop() {
     box.classList.toggle("urgent", left <= 15);
     if (left === 0 && r.players && r.players[state.playerId]) {
       $("submitBidBtn").disabled = true;
-      $("bidStatusMsg").textContent = "Time is up! Waiting for Organizer to reveal.";
+      $("bidStatusMsg").textContent = "Time is up! Revealing...";
     }
+    maybeAutoReveal(r);
   }, 250);
+}
+
+// Reveal as soon as every eligible hand has bid, or when time runs out.
+// The organizer's client does it. If the organizer is offline, or 30s late, anyone may.
+function maybeAutoReveal(r) {
+  if (!r.players || !r.players[state.playerId]) return;
+  if (r.status !== "BIDDING" || !r.bidDeadline || state.revealingRound === r.round) return;
+  const left = r.bidDeadline - now();
+  const orgOnline = r.players[r.organizer]?.online !== false;
+  const mine = state.isOrg || !orgOnline;
+  const voters = Object.values(r.players).filter(p =>
+    p.status === "ALIVE" && !p.isPhantom && (p.rep ?? 100) >= MIN_BID_REP && p.online !== false);
+  const allIn = voters.length > 0 && voters.every(p => p.hasBid);
+  const due = left <= 0 ? (mine || left <= -TAKEOVER_MS) : (allIn && mine);
+  if (due) revealBids();
 }
 
 // CREATE ROOM
@@ -72,11 +133,12 @@ $("createBtn").onclick = async () => {
   await set(ref(db, `rooms/${roomCode}`), {
     status: "LOBBY",
     round: 1,
+    circle: 0,
     baseShare,
     bidDeadline: 0,
     organizer: playerId,
     players: {
-      [playerId]: { name, status: "ALIVE", cash: 0, rep: 100, hasBid: false, isPhantom: false }
+      [playerId]: { name, status: "ALIVE", cash: 0, rep: 100, hasBid: false, isPhantom: false, online: true }
     },
     bids: {},
     history: {},
@@ -97,16 +159,20 @@ $("joinBtn").onclick = async () => {
 
   const playerId = uid();
   await set(ref(db, `rooms/${roomCode}/players/${playerId}`), {
-    name, status: "ALIVE", cash: 0, rep: 100, hasBid: false, isPhantom: false
+    name, status: "ALIVE", cash: 0, rep: 100, hasBid: false, isPhantom: false, online: true
   });
+  state.roomCode = roomCode;
   await addLog(`${name} joined the circle.`, "sys");
   enterRoom(roomCode, playerId, snap.val().organizer === playerId);
 };
 
 function enterRoom(roomCode, playerId, isOrg) {
+  state.unsubRoom?.();
+  state.unsubConn?.();
   state.roomCode = roomCode;
   state.playerId = playerId;
   state.isOrg = isOrg;
+  $("lobbyError").textContent = "";
   $("lobbyView").classList.add("hidden");
   $("gameView").classList.remove("hidden");
   $("uiRoomCode").textContent = roomCode;
@@ -114,12 +180,84 @@ function enterRoom(roomCode, playerId, isOrg) {
   startTimerLoop();
   saveSession(roomCode, playerId);
 
-  onValue(ref(db, `rooms/${roomCode}`), snap => {
-    if (!snap.exists()) return;
+  state.unsubRoom = onValue(roomRef(), snap => {
+    if (!snap.exists()) { exitToLobby("That room was closed."); return; }
     state.room = snap.val();
+    if (!state.room.players?.[state.playerId]) { exitToLobby("You are no longer in that circle."); return; }
     render();
   });
+
+  // Presence: lets everyone see who dropped off
+  state.unsubConn = onValue(ref(db, ".info/connected"), snap => {
+    if (!snap.val() || !state.playerId) return;
+    onDisconnect(playerRef()).update({ online: false, offlineAt: serverTimestamp() });
+    update(playerRef(), { online: true, offlineAt: null });
+  });
 }
+
+// LEAVE / EXIT
+function exitToLobby(msg = "") {
+  state.unsubRoom?.();
+  state.unsubConn?.();
+  if (state.timerInt) clearInterval(state.timerInt);
+  clearSeat(state.playerId);
+  Object.assign(state, {
+    roomCode: null, playerId: null, isOrg: false, room: null, lastAlertId: null,
+    timerInt: null, unsubRoom: null, unsubConn: null, revealingRound: null
+  });
+  state.dismissed.clear();
+  $("gameView").classList.add("hidden");
+  $("lobbyView").classList.remove("hidden");
+  $("organizerControls").classList.add("hidden");
+  $("endScreen").classList.add("hidden");
+  $("alertModal").style.display = "none";
+  $("resumeBtn").classList.add("hidden");
+  $("lobbyError").textContent = msg;
+  $("topBadges").innerHTML = `<span class="badge">OFFLINE / LOBBY</span>`;
+}
+
+async function leaveRoom() {
+  const r = state.room;
+  const me = r?.players?.[state.playerId];
+  const roomCode = state.roomCode;
+  if (!r || !me) { exitToLobby(); return; }
+
+  const live = isLive(r) && inGame(me);
+  if (live) {
+    const msg = state.isOrg
+      ? "You are the organizer. Leaving now ends the circle for everyone. Leave?"
+      : "Leaving mid-game counts as quitting: your Rep goes to 0 and the organizer covers your share. Leave?";
+    if (!confirm(msg)) return;
+  }
+
+  state.unsubRoom?.();
+  state.unsubRoom = null;
+  try {
+    onDisconnect(playerRef()).cancel();
+    if (live && state.isOrg) {
+      await update(playerRef(), { status: "ABANDONED", rep: 0, online: false });
+      await addLog(`${me.name} (Organizer) ABANDONED the circle with everyone's money.`, "chaos");
+      await endRoom("organizer-left");
+    } else if (live) {
+      await update(playerRef(), { status: "ABANDONED", rep: 0, hasBid: false, online: false });
+      await addLog(`${me.name} QUIT the circle and left the organizer holding the bag.`, "chaos");
+      await triggerAlert("RAGE QUIT!", `${me.name} walked out. The organizer now covers their share every round.`);
+    } else if (r.status === "LOBBY") {
+      if (state.isOrg) {
+        await set(roomRef(), null);
+      } else {
+        await set(playerRef(), null);
+        await addLog(`${me.name} left the lobby.`, "sys");
+      }
+    } else {
+      await update(playerRef(), { online: false });
+    }
+  } catch (e) { console.error(e); }
+  state.roomCode = roomCode;
+  exitToLobby();
+}
+$("leaveBtn").onclick = leaveRoom;
+$("endLeaveBtn").onclick = leaveRoom;
 
 // SAVED SEAT
 // sessionStorage: survives a reload of this tab. localStorage: survives closing it.
@@ -131,10 +269,23 @@ function saveSession(roomCode, playerId) {
 function loadSeat(storage) {
   try { return JSON.parse(window[storage].getItem(SEAT_KEY)); } catch { return null; }
 }
+function clearSeat(playerId) {
+  for (const storage of ["sessionStorage", "localStorage"]) {
+    const seat = loadSeat(storage);
+    if (seat && (!playerId || seat.playerId === playerId)) {
+      try { window[storage].removeItem(SEAT_KEY); } catch {}
+    }
+  }
+}
 async function resumeSeat(seat) {
   const snap = await get(ref(db, `rooms/${seat.roomCode}`));
   const room = snap.val();
-  if (!room?.players?.[seat.playerId]) return;
+  if (!room?.players?.[seat.playerId]) {
+    clearSeat(seat.playerId);
+    $("resumeBtn").classList.add("hidden");
+    $("lobbyError").textContent = "That seat no longer exists.";
+    return;
+  }
   enterRoom(seat.roomCode, seat.playerId, room.organizer === seat.playerId);
 }
 const tabSeat = loadSeat("sessionStorage");
@@ -158,6 +309,85 @@ function addRow(tbody, cells) {
   });
 }
 
+// BANNER: what the people who ran have cost the circle
+function renderBanner(r) {
+  const box = $("fugitiveBanner");
+  box.innerHTML = "";
+  const lines = [];
+  const players = Object.values(r.players);
+  players.filter(p => p.status === "FLED").forEach(p =>
+    lines.push(`${p.name} FLED TO LAOS with ${p.fledWith ?? 0} THB.`));
+  players.filter(p => p.status === "ABANDONED").forEach(p =>
+    lines.push(`${p.name} QUIT the circle.`));
+  const goneCount = players.filter(p => !p.isPhantom && isGone(p)).length;
+  const org = r.players[r.organizer];
+  if (goneCount > 0 && org && !isGone(org) && r.status !== "ENDED") {
+    lines.push(`The organizer covers ${goneCount * r.baseShare} THB every round for the missing hands.`);
+  }
+  box.classList.toggle("hidden", lines.length === 0);
+  lines.forEach(t => {
+    const d = document.createElement("div");
+    d.textContent = `!! ${t}`;
+    box.appendChild(d);
+  });
+}
+
+// FULL-SCREEN SCREENS: fled, busted, dropped, game over
+const END_TEXT = {
+  complete: ["CIRCLE COMPLETE", "Every hand has been paid out."],
+  empty: ["NOBODY LEFT", "No live hands remain. The circle collapsed."],
+  "organizer-left": ["THE ORGANIZER BAILED", "The organizer walked out with the circle still running."]
+};
+
+function renderOverlay(r, me) {
+  const box = $("endScreen");
+  let kind = null;
+  if (r.status === "ENDED") kind = "ENDED";
+  else if (me && ["FLED", "BUSTED", "ABANDONED"].includes(me.status)) kind = me.status;
+  const key = kind ? `${kind}:${r.circle || 0}` : null;
+  if (!kind || state.dismissed.has(key)) { box.classList.add("hidden"); return; }
+
+  $("endArt").textContent = (ART[kind] || "").replace(/^\n/, "");
+  $("endViewBtn").onclick = () => { state.dismissed.add(key); box.classList.add("hidden"); };
+  $("endNewBtn").classList.toggle("hidden", !(kind === "ENDED" && state.isOrg));
+  $("endTableWrap").classList.toggle("hidden", kind !== "ENDED");
+
+  const title = $("endTitle"), body = $("endBody");
+  if (kind === "FLED") {
+    title.textContent = "YOU ESCAPED TO LAOS";
+    body.textContent = `You crossed the Mekong with ${me.fledWith ?? 0} THB. Rep: 0. You are out of the game. The border police can still raid before the next round opens.`;
+  } else if (kind === "BUSTED") {
+    title.textContent = "BUSTED AT THE BORDER";
+    body.textContent = "The cash is gone and your Rep is 0. You are out of the game.";
+  } else if (kind === "ABANDONED") {
+    title.textContent = "YOU ARE OUT";
+    body.textContent = "You quit, or you were dropped for being offline. The organizer covers your share.";
+  } else {
+    const [t, b] = END_TEXT[r.endReason] || END_TEXT.complete;
+    title.textContent = t;
+    body.textContent = b;
+    const tbody = $("endTable");
+    tbody.innerHTML = "";
+    Object.entries(r.players)
+      .filter(([, p]) => !p.isPhantom)
+      .map(([id, p]) => ({ id, p, net: (p.cash || 0) - (p.debt || 0) }))
+      .sort((a, b) => b.net - a.net)
+      .forEach(({ id, p, net }) => {
+        let verdict = net > 0 ? "walked away ahead" : (net < 0 ? "у разбитого корыта" : "broke even");
+        if (p.status === "FLED") verdict = "FUGITIVE";
+        if (p.status === "BUSTED") verdict = "JAILED";
+        if (p.status === "ABANDONED") verdict = "QUIT";
+        const color = net < 0 ? "var(--danger)" : "var(--amber)";
+        addRow(tbody, [
+          [p.name + (id === r.organizer ? " ★" : "")],
+          [`${net} THB`, color],
+          [verdict, color]
+        ]);
+      });
+  }
+  box.classList.remove("hidden");
+}
+
 function render() {
   const r = state.room;
   const players = r.players || {};
@@ -174,10 +404,10 @@ function render() {
     $("myStats").textContent = `YOU: ${me.name} | ${me.status} | CASH: ${me.cash} THB | REP: ${me.rep}`;
     const timeLeft = r.bidDeadline ? r.bidDeadline - now() : 1;
     $("bidStatusMsg").textContent = me.hasBid ? "Sealed bid locked in." : "";
-    const lowRep = (me.rep ?? 100) < 50;
+    const lowRep = (me.rep ?? 100) < MIN_BID_REP;
     $("submitBidBtn").disabled = !(r.status === "BIDDING" && me.status === "ALIVE" && !me.hasBid && timeLeft > 0 && !lowRep);
-    const live = r.status === "BIDDING" || r.status === "REVEAL";
-    const here = me.status === "ALIVE" || me.status === "DEAD";
+    const live = isLive(r);
+    const here = inGame(me);
     $("bribeBtn").disabled = !(live && here && !state.isOrg && me.bribedRound !== r.round && (me.rep ?? 100) < 100);
     $("policeBtn").disabled = !(live && here && !me.calledPolice);
     $("sharkBtn").disabled = !(live && me.status === "ALIVE" && !me.debt);
@@ -191,8 +421,9 @@ function render() {
   tbody.innerHTML = "";
   Object.entries(players).forEach(([id, p]) => {
     const badgeColor = p.status === "ALIVE" ? "var(--border)" : (p.status === "DEAD" ? "var(--amber)" : "var(--danger)");
+    const offline = (!p.isPhantom && p.online === false && !isGone(p)) ? " [OFFLINE]" : "";
     addRow(tbody, [
-      [p.name + (id === r.organizer ? " ★" : "")],
+      [p.name + (id === r.organizer ? " ★" : "") + offline],
       [p.status, badgeColor],
       [p.cash],
       [p.rep],
@@ -225,6 +456,11 @@ function render() {
   $("revealBtn").disabled = r.status !== "BIDDING";
   $("nextRoundBtn").disabled = r.status !== "REVEAL";
   $("phantomBtn").disabled = r.status === "ENDED";
+  $("kickBtn").disabled = !isLive(r);
+  $("newCircleBtn").disabled = r.status !== "ENDED";
+
+  renderBanner(r);
+  renderOverlay(r, me);
 
   // Logs
   const logBox = $("eventLog");
@@ -275,7 +511,7 @@ $("startRoundBtn").onclick = async () => {
       alivePay: r.baseShare,
       deadPay: 0
     };
-    await update(ref(db, `rooms/${state.roomCode}`), updates);
+    await update(roomRef(), updates);
     await addLog(`ROUND 1: Organizer took the full ${pot} THB pot (0% interest) and turned DEAD.`, "win");
   }
 };
@@ -285,20 +521,34 @@ $("submitBidBtn").onclick = async () => {
   const maxBid = state.room.baseShare - 1;
   const bid = Math.min(maxBid, Math.max(0, parseInt($("bidInput").value, 10) || 0));
   $("bidInput").value = bid;
-  await update(ref(db, `rooms/${state.roomCode}`), {
+  await update(roomRef(), {
     [`bids/${state.playerId}`]: bid,
     [`players/${state.playerId}/hasBid`]: true
   });
 };
 
 // REVEAL BIDS & PAYOUT
-$("revealBtn").onclick = async () => {
-  const r = state.room;
-  const bids = r.bids || {};
+// A transaction on the status makes sure only one client does the payout.
+async function revealBids() {
+  state.revealingRound = state.room.round;
+  const claim = await runTransaction(ref(db, `rooms/${state.roomCode}/status`),
+    cur => (cur === "BIDDING" ? "REVEALING" : undefined));
+  if (!claim.committed) return;
+  try {
+    await payoutRound();
+  } catch (e) {
+    console.error(e);
+    await set(ref(db, `rooms/${state.roomCode}/status`), "BIDDING");
+  }
+}
+$("revealBtn").onclick = revealBids;
+
+async function payoutRound() {
+  const r = (await get(roomRef())).val();
   const aliveIds = Object.keys(r.players).filter(id => r.players[id].status === "ALIVE");
 
   if (aliveIds.length === 0) {
-    await update(ref(db, `rooms/${state.roomCode}`), { status: "ENDED", bidDeadline: 0 });
+    await endRoom("empty");
     await addLog("No ALIVE players left. Circle ended.", "win");
     return;
   }
@@ -310,20 +560,21 @@ $("revealBtn").onclick = async () => {
   const bidSummary = aliveIds.map(id => `${r.players[id].name}:${bidOf(id)}`);
   const winnerId = top[Math.floor(Math.random() * top.length)];
 
-  const updates = { status: aliveIds.length === 1 ? "ENDED" : "REVEAL", bidDeadline: 0 };
+  const last = aliveIds.length === 1;
+  const updates = { status: last ? "ENDED" : "REVEAL", bidDeadline: 0 };
+  if (last) updates.endReason = "complete";
   let pot = 0;
   const alivePay = Math.max(0, r.baseShare - highBid);
   const deadPay = r.baseShare;
   const cash = {};
   const add = (id, amount) => { cash[id] = (cash[id] ?? r.players[id].cash ?? 0) + amount; };
-  const gone = p => p.status === "FLED" || p.status === "BUSTED";
 
   Object.entries(r.players).forEach(([id, p]) => {
     if (id === winnerId) return;
     let payer = id;
-    if (gone(p)) {
+    if (isGone(p)) {
       // The organizer covers hands that ran, unless the organizer ran too
-      if (gone(r.players[r.organizer])) return;
+      if (isGone(r.players[r.organizer])) return;
       payer = r.organizer;
     }
     const pay = p.status === "ALIVE" ? alivePay : deadPay;
@@ -342,7 +593,7 @@ $("revealBtn").onclick = async () => {
   Object.entries(cash).forEach(([id, v]) => { updates[`players/${id}/cash`] = v; });
   updates[`history/r${r.round}`] = {
     round: r.round,
-    winner: r.players[winnerId].name,
+    winner: winner.name,
     winBid: highBid,
     allBids: bidSummary.join(", "),
     pot,
@@ -350,34 +601,85 @@ $("revealBtn").onclick = async () => {
     deadPay
   };
 
-  await update(ref(db, `rooms/${state.roomCode}`), updates);
-  await addLog(`ROUND ${r.round} RESULT: ${r.players[winnerId].name} won (${highBid} THB bid) -> Pot: ${pot} THB!`, "win");
-  if (aliveIds.length === 1) await addLog("Every hand has been paid out. Circle ended.", "win");
-};
+  await update(roomRef(), updates);
+  await addLog(`ROUND ${r.round} RESULT: ${winner.name} won (${highBid} THB bid) -> Pot: ${pot} THB!`, "win");
+  if (last) await addLog("Every hand has been paid out. Circle ended.", "win");
+}
 
 // NEXT ROUND (WITH 60s COUNTDOWN)
 $("nextRoundBtn").onclick = async () => {
   const r = state.room;
+  const anyAlive = Object.values(r.players).some(p => p.status === "ALIVE" && !p.isPhantom);
+  if (!anyAlive) {
+    await endRoom("empty");
+    await addLog("No live hands left to bid. Circle ended.", "win");
+    return;
+  }
   const deadline = now() + BID_SECONDS * 1000;
-  await update(ref(db, `rooms/${state.roomCode}`), {
+  const updates = {
     round: r.round + 1,
     status: "BIDDING",
     bidDeadline: deadline,
     bids: {}
-  });
+  };
+  Object.entries(r.players).forEach(([id, p]) => { if (p.hasBid) updates[`players/${id}/hasBid`] = false; });
+  await update(roomRef(), updates);
   await addLog(`--- ROUND ${r.round + 1} OPEN: 60s countdown started! ---`, "sys");
 };
 
+// ORGANIZER: DROP HANDS THAT WENT OFFLINE
+$("kickBtn").onclick = async () => {
+  const r = state.room;
+  const t = now();
+  const stale = Object.entries(r.players).filter(([id, p]) =>
+    !p.isPhantom && id !== r.organizer && inGame(p) && p.online === false &&
+    p.offlineAt && t - p.offlineAt > OFFLINE_KICK_MS);
+  if (stale.length === 0) {
+    await addLog("Nobody has been offline for over 60 seconds.", "sys");
+    return;
+  }
+  const u = {};
+  stale.forEach(([id]) => {
+    u[`${id}/status`] = "ABANDONED";
+    u[`${id}/rep`] = 0;
+    u[`${id}/hasBid`] = false;
+  });
+  await update(ref(db, `rooms/${state.roomCode}/players`), u);
+  await addLog(`${stale.map(([, p]) => p.name).join(", ")} dropped off the grid and left the circle. The organizer covers their share.`, "chaos");
+};
+
+// ORGANIZER: NEW CIRCLE (same room, same people, clean slate)
+$("newCircleBtn").onclick = async () => {
+  const r = state.room;
+  const u = {};
+  Object.entries(r.players).forEach(([id, p]) => {
+    if (p.isPhantom || p.status === "ABANDONED") { u[`players/${id}`] = null; return; }
+    u[`players/${id}/status`] = "ALIVE";
+    u[`players/${id}/cash`] = 0;
+    u[`players/${id}/rep`] = 100;
+    u[`players/${id}/hasBid`] = false;
+    ["debt", "bribedRound", "calledPolice", "fledWith", "fledRound"].forEach(k => { u[`players/${id}/${k}`] = null; });
+  });
+  Object.assign(u, {
+    status: "LOBBY", round: 1, bidDeadline: 0, bids: null, history: null, alert: null, endReason: null,
+    circle: (r.circle || 0) + 1,
+    log: { init: { text: `New circle opened (Base: ${r.baseShare} THB).`, type: "sys", ts: Date.now() } }
+  });
+  await update(roomRef(), u);
+};
+$("endNewBtn").onclick = () => $("newCircleBtn").onclick();
+
 // CHAOS: FLEE TO LAOS
 $("fleeBtn").onclick = async () => {
-  const me = state.room.players[state.playerId];
+  const r = state.room;
+  const me = r.players[state.playerId];
   const caught = Math.random() < Math.max(0.1, (100 - (me.rep ?? 100)) / 100); // low Rep, worse odds
   if (caught) {
-    await update(ref(db, `rooms/${state.roomCode}/players/${state.playerId}`), { status: "BUSTED", cash: 0, rep: 0 });
+    await update(playerRef(), { status: "BUSTED", cash: 0, rep: 0 });
     await addLog(`${me.name} tried to FLEE TO LAOS... BUSTED at Nong Khai! Lost all cash.`, "chaos");
     await triggerAlert("BORDER BUST!", `${me.name} tried to flee across the Mekong with ${me.cash} THB and got caught by police!`);
   } else {
-    await update(ref(db, `rooms/${state.roomCode}/players/${state.playerId}`), { status: "FLED", rep: 0 });
+    await update(playerRef(), { status: "FLED", rep: 0, fledWith: me.cash, fledRound: r.round });
     await addLog(`${me.name} FLED TO LAOS with ${me.cash} THB! Circle is short a payer.`, "chaos");
     await triggerAlert("ESCAPED TO LAOS!", `${me.name} crossed the Mekong with ${me.cash} THB! The circle is in trouble!`);
   }
@@ -411,16 +713,12 @@ $("auditBtn").onclick = async () => {
     await addLog(`AUDIT SUCCESS! Phantom player(s) exposed: ${names}. Organizer busted!`, "chaos");
     await triggerAlert("AUDIT EXPOSED FRAUD!", `Caught phantom player(s): ${names}! The Organizer's Rep is now 0.`);
   } else {
-    await update(ref(db, `rooms/${state.roomCode}/players/${state.playerId}`), {
+    await update(playerRef(), {
       rep: Math.max(0, (r.players[state.playerId].rep ?? 100) - 20)
     });
     await addLog(`${r.players[state.playerId].name} called an audit... CLEAN LEDGER (-20 Rep).`, "sys");
   }
 };
-
-// Game rules
-const BRIBE = 300, LOAN = 1000, LOAN_REPAY = 1300, MIN_BID_REP = 50;
-const myRef = () => ref(db, `rooms/${state.roomCode}/players/${state.playerId}`);
 
 // BRIBE: paid to the organizer, once per round
 $("bribeBtn").onclick = async () => {
@@ -435,26 +733,64 @@ $("bribeBtn").onclick = async () => {
   await addLog(`${me.name} slipped ${BRIBE} THB to the organizer (+25 Rep).`, "win");
 };
 
-// CALL POLICE: once per player. A real report freezes the circle.
+// CALL POLICE: once per player.
+// A fugitive can only be caught in the round they fled; their cash is split among the hands still in.
+// Phantoms are removed and the organizer's Rep drops to 0.
 $("policeBtn").onclick = async () => {
-  const me = state.room.players[state.playerId];
-  const criminals = Object.values(state.room.players).filter(p => p.status === "FLED" || p.isPhantom);
-  if (criminals.length > 0) {
-    const names = criminals.map(c => c.name).join(", ");
-    await update(myRef(), { calledPolice: true });
-    await update(ref(db, `rooms/${state.roomCode}`), { status: "ENDED", bidDeadline: 0 });
-    await addLog(`POLICE RAID! Ledger frozen. Warrants issued for: ${names}!`, "chaos");
-    await triggerAlert("POLICE RAID!", `Officers froze the ledger and flagged: ${names}!`);
-  } else {
-    await update(myRef(), { calledPolice: true, rep: Math.max(0, (me.rep ?? 100) - 30) });
-    await addLog(`${me.name} called the cops on a clean circle (-30 Rep).`, "sys");
+  const r = state.room;
+  const me = r.players[state.playerId];
+  const entries = Object.entries(r.players);
+  const fugitives = entries.filter(([_, p]) => p.status === "FLED" && p.fledRound === r.round);
+  const ghosts = entries.filter(([_, p]) => p.isPhantom);
+  const lateFugitives = entries.some(([_, p]) => p.status === "FLED");
+
+  if (fugitives.length === 0 && ghosts.length === 0) {
+    if (lateFugitives) {
+      await update(playerRef(), { calledPolice: true });
+      await addLog(`${me.name} called the police, but the fugitives are already deep in Laos. Call wasted.`, "sys");
+    } else {
+      await update(playerRef(), { calledPolice: true, rep: Math.max(0, (me.rep ?? 100) - 30) });
+      await addLog(`${me.name} called the cops on a clean circle (-30 Rep).`, "sys");
+    }
+    return;
+  }
+
+  const u = { [`${state.playerId}/calledPolice`]: true };
+  const caught = [];
+
+  if (fugitives.length > 0) {
+    const seized = fugitives.reduce((sum, [_, p]) => sum + Math.max(0, p.cash || 0), 0);
+    const receivers = entries.filter(([_, p]) => !p.isPhantom && inGame(p));
+    const share = Math.floor(seized / receivers.length);
+    const rest = seized - share * receivers.length;
+    fugitives.forEach(([id, p]) => {
+      u[`${id}/status`] = "BUSTED";
+      u[`${id}/cash`] = 0;
+      u[`${id}/rep`] = 0;
+      caught.push(p.name);
+    });
+    receivers.forEach(([id, p]) => {
+      u[`${id}/cash`] = (p.cash || 0) + share + (id === state.playerId ? rest : 0);
+    });
+    await update(ref(db, `rooms/${state.roomCode}/players`), u);
+    await addLog(`POLICE RAID! ${caught.join(", ")} caught at the border. ${seized} THB seized and split among the remaining hands.`, "chaos");
+    await triggerAlert("BORDER RAID!", `${caught.join(", ")} caught with the loot. ${seized} THB split among the players left.`);
+  }
+
+  if (ghosts.length > 0) {
+    const names = ghosts.map(([_, p]) => p.name).join(", ");
+    const g = { [`${state.playerId}/calledPolice`]: true, [`${r.organizer}/rep`]: 0 };
+    ghosts.forEach(([id]) => { g[id] = null; });
+    await update(ref(db, `rooms/${state.roomCode}/players`), g);
+    await addLog(`POLICE found phantom hand(s): ${names}. Organizer's Rep is now 0.`, "chaos");
+    if (fugitives.length === 0) await triggerAlert("POLICE RAID!", `Officers exposed phantom hand(s): ${names}. The Organizer's Rep is now 0.`);
   }
 };
 
 // LOAN SHARK: one debt at a time, taken out of your next pot
 $("sharkBtn").onclick = async () => {
   const me = state.room.players[state.playerId];
-  await update(myRef(), {
+  await update(playerRef(), {
     cash: (me.cash || 0) + LOAN,
     debt: LOAN_REPAY,
     rep: Math.max(0, (me.rep ?? 100) - 30)

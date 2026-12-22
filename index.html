@@ -9,7 +9,7 @@
 <body>
   <div class="container">
     <div class="header">
-      <h1>&gt; LEN_SHARE.EXE [v2.1 // 1995]</h1>
+      <h1>&gt; LEN_SHARE.EXE [v3.0 // 1995]</h1>
       <div id="topBadges">
         <span class="badge">OFFLINE / LOBBY</span>
       </div>
@@ -47,8 +47,13 @@
           PHASE: <span id="uiStatus" style="color:var(--cyan);">LOBBY</span>
           <div id="myStats" class="small" style="margin-top:4px;"></div>
         </div>
-        <div id="timerDisplay" class="timer-box">--:--</div>
+        <div style="display:flex; gap:8px; align-items:center;">
+          <button class="danger" id="leaveBtn">[ LEAVE ]</button>
+          <div id="timerDisplay" class="timer-box">--:--</div>
+        </div>
       </div>
+
+      <div id="fugitiveBanner" class="fugitive-banner hidden"></div>
 
       <div class="grid">
         <!-- LEFT: LIVE LEDGER -->
@@ -77,6 +82,8 @@
               <button id="nextRoundBtn">Open Next Round (60s)</button>
               <button class="danger" id="phantomBtn">Inject Phantom (มือผี)</button>
               <button class="cyan" id="fakeBidBtn">Drop Fake Bid Rumor</button>
+              <button class="danger" id="kickBtn">Drop Offline Hands (60s+)</button>
+              <button class="amber" id="newCircleBtn">New Circle (Reset)</button>
             </div>
           </div>
         </div>
@@ -136,6 +143,26 @@
       <div class="panel">
         <h2>// EVENT LOG</h2>
         <div id="eventLog" class="log"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- GAME OVER / FLED / BUSTED SCREEN -->
+  <div id="endScreen" class="overlay hidden">
+    <div class="overlay-box">
+      <pre id="endArt" class="art"></pre>
+      <h2 id="endTitle" style="color:var(--danger); margin:8px 0;"></h2>
+      <p id="endBody" class="small"></p>
+      <div id="endTableWrap" class="table-wrap hidden">
+        <table>
+          <thead><tr><th>Player</th><th>Net</th><th>Verdict</th></tr></thead>
+          <tbody id="endTable"></tbody>
+        </table>
+      </div>
+      <div class="btn-row">
+        <button class="amber hidden" id="endNewBtn">[ NEW CIRCLE ]</button>
+        <button id="endViewBtn">[ VIEW LEDGER ]</button>
+        <button class="danger" id="endLeaveBtn">[ LEAVE ROOM ]</button>
       </div>
     </div>
   </div>
